@@ -263,7 +263,7 @@ A client must never resurrect an agent that was stopped on purpose, and must alw
 | **SDK:** secrets at rest (U5), wake-from-sleep re-check, refresh backoff when billing is offline | Not started |
 | **CLI:** `--profile` / `IDR_PROFILE`, `idr profiles list/add/use/rename/remove`, `idr stop`, Ctrl+C detaches; account bound to the profile at sign-in | Done |
 | **GUI:** profile picker and top-bar switcher (Keep serving / Stop it / Cancel), attaches to an agent `idr` starts | Done |
-| **GUI:** tray listing every profile, Tray > Stop all agents, single instance | Not started |
+| **GUI:** tray listing every profile (serving marked, click switches), Tray > Stop all agents, Tray > Quit asks Stop / Leave running, single instance per user and flavor | Done (Windows) |
 | Shutdown waits only while sessions are active (bounded by the grace period); Presence reconnect sleeps and connect attempts end at drain; `wait_for_drain` lost-wakeup race fixed | Done: `agent_shutdown` exits in 0.1 s, down from 10 s |
 
 - **Required code for `agent_reload`:** today the connector registry is built once and passed by `Arc` to both Presence clients (`main.rs`). It must become swappable, for example with `ArcSwap`. Today the SDK restarts the whole agent on every service edit, which drops sessions.
