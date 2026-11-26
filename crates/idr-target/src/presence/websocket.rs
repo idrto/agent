@@ -141,12 +141,20 @@ impl PresenceWebSocketClient {
                 }
             }
             let network = PresenceNetworkCaps::from_detect(&caps);
-            match self.connect_with_fallback(role_label, &network).await {
+            // A connect attempt can take its full timeout; a drain cancels it.
+            let attempt = tokio::select! {
+                r = self.connect_with_fallback(role_label, &network) => r,
+                _ = self.shutdown.wait_for_drain() => break,
+            };
+            match attempt {
                 Ok(true) => {
                     // Presence drops a closed connection's registration about 1s later,
                     // keyed by identity only: wait that out so it can't drop the new one.
                     backoff = self.cfg.reconnect_initial();
-                    sleep(Duration::from_secs(2)).await;
+                    tokio::select! {
+                        _ = sleep(Duration::from_secs(2)) => {}
+                        _ = self.shutdown.wait_for_drain() => break,
+                    }
                     continue;
                 }
                 Ok(false) => {
@@ -162,7 +170,11 @@ impl PresenceWebSocketClient {
                 .presence_connected
                 .with_label_values(&[role_label])
                 .set(0);
-            sleep(backoff).await;
+            // A stopping agent must not sit out a reconnect backoff (up to 30 s).
+            tokio::select! {
+                _ = sleep(backoff) => {}
+                _ = self.shutdown.wait_for_drain() => break,
+            }
             backoff = (backoff * 2).min(self.cfg.reconnect_max());
         }
         Ok(())

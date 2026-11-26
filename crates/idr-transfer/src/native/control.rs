@@ -138,6 +138,13 @@ impl Handler for Control {
     async fn handle(&self, req: Request) -> Response {
         let m = &self.manager;
         let Some(id) = (match &req {
+            // Agent lifecycle requests are answered by the agent binary, not transfers.
+            Request::AgentStatus
+            | Request::AgentShutdown
+            | Request::AgentKeep { .. }
+            | Request::AgentAttach => {
+                return Response::err("unsupported")
+            }
             Request::Send { .. } | Request::List | Request::Peers => Some([0; 16]),
             Request::Status { id }
             | Request::Pause { id }
@@ -150,6 +157,12 @@ impl Handler for Control {
             return Response::err("invalid_argument");
         };
         match req {
+            Request::AgentStatus
+            | Request::AgentShutdown
+            | Request::AgentKeep { .. }
+            | Request::AgentAttach => {
+                Response::err("unsupported")
+            }
             Request::Send { target, paths } => match queue_paths(m, &target, &paths) {
                 Ok(t) => Response::ok(info_json(&m.status(&t).unwrap())),
                 Err(e) => {

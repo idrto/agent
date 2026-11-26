@@ -21,7 +21,9 @@ idr-target = { workspace = true }
 idr-dp = { workspace = true }
 idr-transfer = { workspace = true, features = ["native"] }
 anyhow = { workspace = true }
+async-trait = "0.1"
 clap = { workspace = true }
+serde_json = { workspace = true }
 prometheus = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "fs", "signal"] }

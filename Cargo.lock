@@ -3012,6 +3012,7 @@ name = "target-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "idr-dp",
  "idr-target",
@@ -3019,6 +3020,7 @@ dependencies = [
  "idr-transfer",
  "prometheus",
  "rustls",
+ "serde_json",
  "tokio",
  "tracing",
 ]

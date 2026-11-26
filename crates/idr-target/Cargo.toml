@@ -86,6 +86,11 @@ required-features = ["webrtc"]
 name = "transfer_loopback"
 required-features = ["webrtc"]
 
+# ADR-0020 worker-limit validation (real WebRTC loopback under load).
+[[example]]
+name = "worker_bench"
+required-features = ["webrtc"]
+
 [[bench]]
 name = "relay_table"
 harness = false

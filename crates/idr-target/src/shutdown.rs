@@ -54,10 +54,15 @@ impl ShutdownCoordinator {
     }
 
     pub async fn wait_for_drain(&self) {
+        // Register before checking the flag: a drain between the check and the
+        // await would otherwise be missed (`notify_waiters` keeps no permit).
+        let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_draining() {
             return;
         }
-        self.inner.notify.notified().await;
+        notified.await;
     }
 
     pub async fn wait_grace_period(&self, grace: Duration) {
@@ -74,5 +79,34 @@ impl ShutdownCoordinator {
 impl Default for ShutdownCoordinator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A waiter wakes for a drain that starts before, during or after it waits.
+    #[tokio::test]
+    async fn wait_for_drain_never_misses_the_drain() {
+        let done = ShutdownCoordinator::new();
+        done.begin_drain();
+        tokio::time::timeout(Duration::from_millis(100), done.wait_for_drain())
+            .await
+            .expect("already draining returns at once");
+
+        for delay_ms in [0u64, 1, 20] {
+            let s = ShutdownCoordinator::new();
+            let waiter = tokio::spawn({
+                let s = s.clone();
+                async move { s.wait_for_drain().await }
+            });
+            sleep(Duration::from_millis(delay_ms)).await;
+            s.begin_drain();
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("waiter woke")
+                .unwrap();
+        }
     }
 }

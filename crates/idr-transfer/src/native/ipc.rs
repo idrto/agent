@@ -55,6 +55,17 @@ pub enum Request {
     },
     /// Peers with a bound session now: send targets (Source FQHNs or Target SKIs).
     Peers,
+    /// Agent runtime state (ADR-0020). Not the transfer `status`.
+    AgentStatus,
+    /// Graceful stop requested by a client; the agent drains, then exits 0.
+    AgentShutdown,
+    /// Keep running with no client attached (background profile).
+    AgentKeep { on: bool },
+    /// Hold this connection as a lease (ADR-0020). The reply is the current
+    /// status; after it the agent only pushes `{"event": …}` lines (`status`
+    /// on change, `stopping` before an intentional exit) until either side
+    /// closes. Closing the connection releases the lease.
+    AgentAttach,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +99,13 @@ impl Response {
 #[async_trait]
 pub trait Handler: Send + Sync {
     async fn handle(&self, req: Request) -> Response;
+
+    /// `agent_attach`: the reply and the events to push for this lease. The
+    /// lease lasts while the receiver lives; it is dropped when the client
+    /// disconnects. `None` = attaching is not supported here.
+    async fn attach(&self) -> Option<(Response, tokio::sync::mpsc::Receiver<serde_json::Value>)> {
+        None
+    }
 }
 
 /// Where an agent listens: `agent` is e.g. `"source-agent"`; `dir` holds the
@@ -127,6 +145,41 @@ pub async fn call(addr: &IpcAddr, req: &Request) -> Result<Response, CallError> 
 
 const MAX_LINE: usize = 64 * 1024;
 
+async fn write_line<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, v: &T) -> io::Result<()> {
+    let mut out = serde_json::to_vec(v).unwrap_or_default();
+    out.push(b'\n');
+    w.write_all(&out).await
+}
+
+/// Push `events` to an attached client until it disconnects or the agent
+/// drops the sender. Anything the client sends meanwhile is ignored; its EOF
+/// (or a broken pipe) ends the lease.
+async fn hold_lease<R, W>(
+    reader: &mut BufReader<tokio::io::Take<R>>,
+    w: &mut W,
+    mut events: tokio::sync::mpsc::Receiver<serde_json::Value>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut sink = String::new();
+    loop {
+        tokio::select! {
+            ev = events.recv() => match ev {
+                Some(v) => if write_line(w, &v).await.is_err() { return },
+                None => return,
+            },
+            r = reader.read_line(&mut sink) => {
+                if matches!(r, Ok(0) | Err(_)) {
+                    return;
+                }
+                sink.clear();
+                reader.get_mut().set_limit(MAX_LINE as u64);
+            }
+        }
+    }
+}
+
 async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(stream: S, handler: Arc<dyn Handler>) {
     let (r, mut w) = tokio::io::split(stream);
     // One request line may not exceed MAX_LINE.
@@ -139,6 +192,18 @@ async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(stream: S, handler: Arc<d
             Ok(_) => {}
         }
         reader.get_mut().set_limit(MAX_LINE as u64);
+        if let Ok(Request::AgentAttach) = serde_json::from_str::<Request>(&buf) {
+            let Some((reply, events)) = handler.attach().await else {
+                if write_line(&mut w, &Response::err("unsupported")).await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            if write_line(&mut w, &reply).await.is_ok() {
+                hold_lease(&mut reader, &mut w, events).await;
+            }
+            return;
+        }
         let resp = match serde_json::from_str::<Request>(&buf) {
             Ok(req) => {
                 // Optional caller context (`"ctx":{"traceparent",...}`, docs/observability/02 §4):
@@ -156,11 +221,30 @@ async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(stream: S, handler: Arc<d
             }
             Err(_) => Response::err("invalid_argument"),
         };
-        let mut out = serde_json::to_vec(&resp).unwrap_or_default();
-        out.push(b'\n');
-        if w.write_all(&out).await.is_err() {
+        if write_line(&mut w, &resp).await.is_err() {
             return;
         }
+    }
+}
+
+/// A claimed IPC endpoint, not yet accepting connections.
+pub struct Listener(imp::Listener);
+
+/// Claim `addr`. Fails with [`io::ErrorKind::AddrInUse`] when another agent
+/// already serves it, so a second agent for the same profile can exit instead
+/// of running without its control endpoint.
+pub async fn bind(addr: IpcAddr) -> io::Result<Listener> {
+    imp::bind(addr).await.map(Listener)
+}
+
+impl Listener {
+    /// Serve `handler` until `shutdown` turns true.
+    pub async fn serve(
+        self,
+        handler: Arc<dyn Handler>,
+        shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        self.0.serve(handler, shutdown).await
     }
 }
 
@@ -170,7 +254,14 @@ pub async fn serve(
     handler: Arc<dyn Handler>,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    imp::serve(addr, handler, shutdown).await
+    bind(addr).await?.serve(handler, shutdown).await
+}
+
+fn in_use(detail: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrInUse,
+        format!("another agent serves this IPC endpoint ({detail})"),
+    )
 }
 
 #[cfg(unix)]
@@ -208,14 +299,37 @@ mod imp {
         UnixStream::connect(&addr.0).await
     }
 
-    pub async fn serve(
-        addr: IpcAddr,
-        handler: Arc<dyn Handler>,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> io::Result<()> {
+    pub struct Listener(UnixListener);
+
+    pub async fn bind(addr: IpcAddr) -> io::Result<Listener> {
+        // A live agent answers: never unlink its socket (that would let two
+        // agents run for one profile). A stale file from a crash is removed.
+        // ponytail: check-then-unlink races two agents starting at once; the
+        // SDK serializes starts per profile with `agent.lock` (ADR-0020).
+        if connect_any(&addr).await.is_ok() {
+            return Err(in_use(&addr.0));
+        }
         let _ = std::fs::remove_file(&addr.0);
         let listener = UnixListener::bind(&addr.0)?;
         std::fs::set_permissions(&addr.0, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Listener(listener))
+    }
+
+    impl Listener {
+        pub async fn serve(
+            self,
+            handler: Arc<dyn Handler>,
+            shutdown: watch::Receiver<bool>,
+        ) -> io::Result<()> {
+            serve_on(self.0, handler, shutdown).await
+        }
+    }
+
+    async fn serve_on(
+        listener: UnixListener,
+        handler: Arc<dyn Handler>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
         let me = rustix::process::getuid().as_raw();
         loop {
             let (stream, _) = tokio::select! {
@@ -392,24 +506,41 @@ mod imp {
         }
     }
 
-    pub async fn serve(
+    pub struct Listener {
         addr: IpcAddr,
-        handler: Arc<dyn Handler>,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> io::Result<()> {
+        sd: Descriptor,
+        server: tokio::net::windows::named_pipe::NamedPipeServer,
+    }
+
+    pub async fn bind(addr: IpcAddr) -> io::Result<Listener> {
         let sd = descriptor()?;
         // First instance: fails if another process already owns this pipe name.
-        let mut server = create(&addr, &sd, true)?;
-        loop {
-            tokio::select! {
-                r = server.connect() => r?,
-                _ = shutdown.changed() => return Ok(()),
+        let server = create(&addr, &sd, true).map_err(|e| match e.raw_os_error() {
+            // ERROR_ACCESS_DENIED / ERROR_PIPE_BUSY: the name is taken.
+            Some(5) | Some(231) => in_use(&addr.0),
+            _ => e,
+        })?;
+        Ok(Listener { addr, sd, server })
+    }
+
+    impl Listener {
+        pub async fn serve(
+            self,
+            handler: Arc<dyn Handler>,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> io::Result<()> {
+            let Listener { addr, sd, mut server } = self;
+            loop {
+                tokio::select! {
+                    r = server.connect() => r?,
+                    _ = shutdown.changed() => return Ok(()),
+                }
+                let next = create(&addr, &sd, false)?;
+                tokio::spawn(serve_conn(
+                    std::mem::replace(&mut server, next),
+                    handler.clone(),
+                ));
             }
-            let next = create(&addr, &sd, false)?;
-            tokio::spawn(serve_conn(
-                std::mem::replace(&mut server, next),
-                handler.clone(),
-            ));
         }
     }
 }
@@ -451,6 +582,131 @@ mod tests {
             assert_eq!(r.data["cmd"], "pause");
         }
         let _ = stop.send(true);
+    }
+
+    /// ADR-0020: a second agent for the same endpoint can't claim it, and the
+    /// first keeps serving; once the first stops, the endpoint is free again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn second_bind_is_refused_while_first_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = IpcAddr(format!(
+            "{}-dup-{}",
+            IpcAddr::for_agent("idr-test", dir.path()).unwrap().0,
+            std::process::id()
+        ));
+        let first = bind(addr.clone()).await.unwrap();
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(first.serve(Arc::new(Echo), rx));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let err = bind(addr.clone()).await.err().expect("duplicate bind refused");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
+        assert!(call(&addr, &Request::List).await.unwrap().ok, "first still serves");
+
+        let _ = stop.send(true);
+        let _ = task.await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        bind(addr).await.expect("free after the first agent stops");
+    }
+
+    struct Leasing(std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<serde_json::Value>>>);
+
+    #[async_trait]
+    impl Handler for Leasing {
+        async fn handle(&self, _: Request) -> Response {
+            Response::err("unused")
+        }
+        async fn attach(&self) -> Option<(Response, tokio::sync::mpsc::Receiver<serde_json::Value>)> {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            self.0.lock().unwrap().push(tx);
+            Some((Response::ok(serde_json::json!({ "leases": 1 })), rx))
+        }
+    }
+
+    async fn read_json_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>) -> serde_json::Value {
+        let mut line = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(3), r.read_line(&mut line))
+            .await
+            .expect("line in time")
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// ADR-0020: `agent_attach` replies, then streams pushed events; closing the
+    /// client releases the lease (the agent sees its sender closed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_streams_events_and_disconnect_releases_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = IpcAddr(format!(
+            "{}-lease-{}",
+            IpcAddr::for_agent("idr-test", dir.path()).unwrap().0,
+            std::process::id()
+        ));
+        let handler = Arc::new(Leasing(Default::default()));
+        let (stop, rx) = watch::channel(false);
+        tokio::spawn(serve(addr.clone(), handler.clone(), rx));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let client = imp::connect(&addr).await.unwrap();
+        let (r, mut w) = tokio::io::split(client);
+        let mut r = BufReader::new(r);
+        w.write_all(b"{\"cmd\":\"agent_attach\"}\n").await.unwrap();
+        let reply = read_json_line(&mut r).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["data"]["leases"], 1);
+
+        let tx = handler.0.lock().unwrap()[0].clone();
+        tx.send(serde_json::json!({ "event": "stopping", "reason": "requested" }))
+            .await
+            .unwrap();
+        assert_eq!(read_json_line(&mut r).await["event"], "stopping");
+        assert!(!tx.is_closed(), "lease held while connected");
+
+        drop(w);
+        drop(r);
+        let released = async {
+            while !tx.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), released)
+            .await
+            .expect("lease released when the client disconnects");
+        let _ = stop.send(true);
+    }
+
+    /// A handler without leases answers `agent_attach` with `unsupported` and
+    /// keeps the connection usable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_unsupported_keeps_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = IpcAddr(format!(
+            "{}-nolease-{}",
+            IpcAddr::for_agent("idr-test", dir.path()).unwrap().0,
+            std::process::id()
+        ));
+        let (stop, rx) = watch::channel(false);
+        tokio::spawn(serve(addr.clone(), Arc::new(Echo), rx));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = imp::connect(&addr).await.unwrap();
+        let (r, mut w) = tokio::io::split(client);
+        let mut r = BufReader::new(r);
+        w.write_all(b"{\"cmd\":\"agent_attach\"}\n{\"cmd\":\"list\"}\n").await.unwrap();
+        assert_eq!(read_json_line(&mut r).await["error"], "unsupported");
+        assert_eq!(read_json_line(&mut r).await["data"]["cmd"], "list");
+        let _ = stop.send(true);
+    }
+
+    /// The lifecycle requests keep their wire names (`agent_status`, …).
+    #[test]
+    fn agent_requests_wire_names() {
+        let r: Request = serde_json::from_str(r#"{"cmd":"agent_keep","on":true}"#).unwrap();
+        assert_eq!(r, Request::AgentKeep { on: true });
+        assert_eq!(
+            serde_json::to_string(&Request::AgentStatus).unwrap(),
+            r#"{"cmd":"agent_status"}"#
+        );
+        assert_eq!(request_name(&Request::AgentShutdown), "agent_shutdown");
     }
 
     /// CLI-017: on Windows the pipe's DACL is protected and names only this user.
@@ -575,6 +831,10 @@ fn request_name(r: &Request) -> &'static str {
         Request::Accept { .. } => "accept",
         Request::Reject { .. } => "reject",
         Request::Peers => "peers",
+        Request::AgentStatus => "agent_status",
+        Request::AgentShutdown => "agent_shutdown",
+        Request::AgentKeep { .. } => "agent_keep",
+        Request::AgentAttach => "agent_attach",
     }
 }
 

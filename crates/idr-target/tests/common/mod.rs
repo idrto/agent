@@ -39,6 +39,15 @@ use uuid::Uuid;
 
 pub const FQHN: &str = "loop--test.idr.to";
 
+/// Runtime the Target side of each loopback session runs on. Unset (tests):
+/// the caller's runtime. The worker benchmark sets a sized one, so the Target
+/// gets only the workers `[runtime].worker_threads` would give the real agent.
+static TARGET_RT: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+pub fn set_target_runtime(h: tokio::runtime::Handle) {
+    let _ = TARGET_RT.set(h);
+}
+
 // ---- Target services ------------------------------------------------------
 
 struct AddrConnector {
@@ -201,11 +210,15 @@ impl WebRtcSignalingClient for LoopPresence {
             connectors: self.connectors.clone(),
             transfers: self.transfers.clone(),
         };
-        tokio::spawn(async move {
+        let session = async move {
             if let Err(e) = run_responder_session(rt).await {
                 eprintln!("target session ended: {e}");
             }
-        });
+        };
+        match TARGET_RT.get() {
+            Some(h) => drop(h.spawn(session)),
+            None => drop(tokio::spawn(session)),
+        }
         Ok(Box::new(LoopChannel {
             session_id,
             sessions,

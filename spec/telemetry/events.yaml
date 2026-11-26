@@ -117,6 +117,7 @@ events:
   agent.process.crash_budget_exceeded: { kind: event, level: ERROR, attrs: [restart.count], owner: idr_target }
   agent.ipc.request:              { kind: span,  level: DEBUG, attrs: [ipc.cmd], owner: any }
   agent.ipc.failed:               { kind: event, level: WARN,  attrs: [ipc.cmd], owner: any }
+  agent.ipc.duplicate:            { kind: event, level: ERROR, attrs: [], owner: any, note: "another agent already serves this profile's IPC endpoint; this one exits with code 3 (ADR-0020)" }
   target.agent.start:             { kind: span,  level: INFO,  attrs: [], owner: idr_target }
   target.agent.start_requested:   { kind: event, level: INFO,  attrs: [target.fqhn], owner: idr_target }
   target.agent.start_skipped:     { kind: event, level: INFO,  attrs: [reason], owner: idr_target }
@@ -344,6 +345,7 @@ events:
   agent.process.reaped:            { kind: event, level: INFO,  attrs: [process.pid], owner: idr_target }
   agent.restart.scheduled:         { kind: event, level: INFO,  attrs: [attempt, delay_ms, exit_code], owner: idr_target }
   agent.restart.budget_exceeded:   { kind: event, level: WARN,  attrs: [restarts, exit_code], owner: idr_target }
+  agent.lease.lost:                { kind: event, level: WARN,  attrs: [], owner: idr_target, note: "a profile agent closed this client's lease without a stopping event: treated as a crash (ADR-0020)" }
   target.sdk.agent_output:         { kind: event, level: DEBUG, attrs: [source], owner: idr_target }
 
   # HTTP client spans (P1-31)

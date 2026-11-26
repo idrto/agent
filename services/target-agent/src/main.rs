@@ -154,13 +154,30 @@ fn transfer_data_dir(cfg: &Config) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Start file transfer when `[file_transfer]` is enabled: the transfer manager,
-/// local policy, the WebRTC endpoint and the CLI's IPC server.
+/// This profile's IPC endpoint (`[ipc]`, ADR-0020). Same for the agent and
+/// its `transfer` CLI.
+fn ipc_addr(cfg: &Config) -> Result<idr_transfer::native::ipc::IpcAddr> {
+    Ok(idr_transfer::native::ipc::IpcAddr::for_agent(
+        &cfg.ipc.agent_name()?,
+        &transfer_data_dir(cfg)?,
+    )?)
+}
+
+/// Exit code when another agent already serves this profile (ADR-0020).
+const EXIT_DUPLICATE: i32 = 3;
+
+/// File transfer pieces when `[file_transfer]` is enabled: the transfer
+/// manager, local policy, the WebRTC endpoint and its IPC handler.
+type Transfers = (
+    Arc<idr_target::webrtc::local::TransferEndpoint>,
+    Arc<idr_transfer::native::control::Control>,
+);
+
+/// Start file transfer when `[file_transfer]` is enabled.
 fn start_transfers(
     cfg: &Config,
     dp: Option<&idr_dp::DeviceIdentity>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Result<Option<Arc<idr_target::webrtc::local::TransferEndpoint>>> {
+) -> Result<Option<Transfers>> {
     use idr_transfer::policy::{PeerRule, PolicyEngine, ReceivePolicy};
     let ft = &cfg.file_transfer;
     if !ft.enabled {
@@ -234,19 +251,186 @@ fn start_transfers(
     tokio::spawn(async move { while events.recv().await.is_some() {} });
     let mut permitted = ft.permitted_dirs.clone();
     permitted.push(receive_dir);
-    let addr = idr_transfer::native::ipc::IpcAddr::for_agent("target-agent", &data_dir)?;
     let control = Arc::new(idr_transfer::native::control::Control { manager, permitted });
-    tokio::spawn(async move {
-        if let Err(e) = idr_transfer::native::ipc::serve(addr, control, shutdown).await {
-            warn!(error = %e, "local IPC unavailable");
-        }
-    });
     info!("file transfer enabled");
-    Ok(Some(endpoint))
+    Ok(Some((endpoint, control)))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Answers the agent lifecycle requests (ADR-0020) and hands the rest to file
+/// transfer when it is on.
+struct AgentControl {
+    started_at: u64,
+    flavor: String,
+    profile_id: String,
+    fqhn: String,
+    metrics: Metrics,
+    sessions: Arc<WebRtcSessionManager>,
+    metrics_addr: Option<String>,
+    keep: std::sync::atomic::AtomicBool,
+    /// Intentional stop, with its `stopping` reason (`requested`, `idle`).
+    stop: tokio::sync::mpsc::Sender<&'static str>,
+    transfers: Option<Arc<idr_transfer::native::control::Control>>,
+    /// One pusher per attached client; a closed one is a released lease.
+    leases: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<serde_json::Value>>>,
+    /// `[runtime].idle_shutdown_seconds`; None = never stop for idleness.
+    idle_shutdown: Option<std::time::Duration>,
+    /// Unix seconds when the idle grace ends, while it runs.
+    idle_deadline: std::sync::Mutex<Option<u64>>,
+    /// Set with the `stopping` push; later pushes are dropped.
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+/// Bumped when `agent_status` fields change incompatibly.
+const IPC_VERSION: u32 = 1;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl AgentControl {
+    /// Attached clients; drops the leases whose client went away.
+    fn lease_count(&self) -> usize {
+        let mut l = lock(&self.leases);
+        l.retain(|tx| !tx.is_closed());
+        l.len()
+    }
+
+    /// Push `event` to every attached client. A client too slow to drain its
+    /// queue misses the event but keeps its lease (the next status repeats it).
+    /// After `stopping`, nothing else is pushed: it is always the last event.
+    fn push(&self, event: serde_json::Value, last: bool) {
+        use std::sync::atomic::Ordering;
+        let mut l = lock(&self.leases);
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if last {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+        l.retain(|tx| !tx.is_closed());
+        for tx in l.iter() {
+            let _ = tx.try_send(event.clone());
+        }
+    }
+
+    /// Sent before every intentional exit, so clients don't restart the agent.
+    fn stopping(&self, reason: &str) {
+        self.push(serde_json::json!({ "event": "stopping", "reason": reason }), true);
+    }
+
+    fn status(&self) -> serde_json::Value {
+        use std::sync::atomic::Ordering;
+        let presence: Vec<_> = ["primary", "secondary"]
+            .iter()
+            .map(|role| {
+                let g = self.metrics.presence_connected.with_label_values(&[role]).get();
+                serde_json::json!({ "role": role, "connected": g == 1 })
+            })
+            .collect();
+        serde_json::json!({
+            "ipc_version": IPC_VERSION,
+            "agent_version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "started_at": self.started_at,
+            "flavor": self.flavor,
+            "profile_id": self.profile_id,
+            "fqhn": self.fqhn,
+            "presence": presence,
+            "sessions_active": self.sessions.active_count(),
+            "leases": self.lease_count(),
+            "keep": self.keep.load(Ordering::Relaxed),
+            "idle_shutdown_seconds": self.idle_shutdown.map(|d| d.as_secs()),
+            "idle_deadline": *lock(&self.idle_deadline),
+            "metrics_addr": self.metrics_addr,
+        })
+    }
+
+    /// Pushes `status` to attached clients when it changes, and runs the idle
+    /// grace: with no lease, no keep flag and no active session for
+    /// `idle_shutdown`, the agent stops with reason `idle`. An active session
+    /// resets the grace, so automatic shutdown never cuts one (ADR-0020 U7).
+    // ponytail: 1 s polling, not change notifications; a status push lags up to 1 s.
+    async fn supervise(self: Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut idle_since: Option<tokio::time::Instant> = None;
+        let mut last = serde_json::Value::Null;
+        loop {
+            tick.tick().await;
+            if let Some(grace) = self.idle_shutdown {
+                let idle = self.lease_count() == 0
+                    && !self.keep.load(Ordering::Relaxed)
+                    && self.sessions.active_count() == 0;
+                if idle {
+                    let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                    *lock(&self.idle_deadline) = Some(unix_now() + grace.saturating_sub(since.elapsed()).as_secs());
+                    if since.elapsed() >= grace {
+                        let _ = self.stop.try_send("idle");
+                        return;
+                    }
+                } else {
+                    idle_since = None;
+                    *lock(&self.idle_deadline) = None;
+                }
+            }
+            let mut now = self.status();
+            // Volatile fields would push every second for nothing.
+            if let Some(o) = now.as_object_mut() {
+                o.remove("idle_deadline");
+            }
+            if now != last {
+                last = now;
+                self.push(serde_json::json!({ "event": "status", "data": self.status() }), false);
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl idr_transfer::native::ipc::Handler for AgentControl {
+    async fn handle(
+        &self,
+        req: idr_transfer::native::ipc::Request,
+    ) -> idr_transfer::native::ipc::Response {
+        use idr_transfer::native::ipc::{Request, Response};
+        match req {
+            Request::AgentStatus => Response::ok(self.status()),
+            Request::AgentKeep { on } => {
+                self.keep.store(on, std::sync::atomic::Ordering::Relaxed);
+                Response::ok(self.status())
+            }
+            Request::AgentShutdown => {
+                // Full channel = a stop is already under way.
+                let _ = self.stop.try_send("requested");
+                Response::ok(serde_json::Value::Null)
+            }
+            other => match &self.transfers {
+                Some(t) => t.handle(other).await,
+                None => Response::err("file_transfer_disabled"),
+            },
+        }
+    }
+
+    async fn attach(
+        &self,
+    ) -> Option<(
+        idr_transfer::native::ipc::Response,
+        tokio::sync::mpsc::Receiver<serde_json::Value>,
+    )> {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        lock(&self.leases).push(tx);
+        Some((idr_transfer::native::ipc::Response::ok(self.status()), rx))
+    }
+}
+
+fn main() -> Result<()> {
     // rustls 0.23 needs an explicit process-wide CryptoProvider when aws-lc-rs and
     // ring are both linked (e.g. via tokio-tungstenite). Required in production too.
     rustls::crypto::aws_lc_rs::default_provider()
@@ -254,7 +438,39 @@ async fn main() -> Result<()> {
         .expect("install rustls aws-lc-rs CryptoProvider");
 
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Commands::Run) {
+    let command = cli.command.unwrap_or(Commands::Run);
+    // `[runtime]` sizes the service's pool (ADR-0020); the one-shot commands use the default.
+    let mut rt = tokio::runtime::Builder::new_multi_thread();
+    rt.enable_all();
+    let service_cfg = match command {
+        Commands::Run => {
+            let cfg = Config::load(&cli.config).context("load configuration")?;
+            if let Some(n) = cfg.runtime.worker_threads {
+                rt.worker_threads(n.max(1));
+            }
+            if let Some(n) = cfg.runtime.max_blocking_threads {
+                rt.max_blocking_threads(n.max(1));
+            }
+            Some(cfg)
+        }
+        _ => None,
+    };
+    let runtime = rt.build().context("start tokio runtime")?;
+    runtime.block_on(async_main(cli.config, cli.identity, command, service_cfg))
+}
+
+async fn async_main(
+    config: PathBuf,
+    identity: Option<PathBuf>,
+    command: Commands,
+    service_cfg: Option<Config>,
+) -> Result<()> {
+    let cli = Cli {
+        config,
+        identity,
+        command: None,
+    };
+    match command {
         Commands::Version => {
             println!("target-agent {}", env!("CARGO_PKG_VERSION"));
             println!("pep: quic (fallback wss)");
@@ -280,13 +496,13 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Run => run_service(cli.config, cli.identity).await,
+        Commands::Run => {
+            let cfg = service_cfg.context("configuration not loaded")?;
+            run_service(cfg, cli.identity).await
+        }
         Commands::Transfer { json, cmd } => {
             let cfg = Config::load(&cli.config).context("load configuration")?;
-            let addr = idr_transfer::native::ipc::IpcAddr::for_agent(
-                "target-agent",
-                &transfer_data_dir(&cfg)?,
-            )?;
+            let addr = ipc_addr(&cfg)?;
             let ok =
                 idr_transfer::native::control::run_cli(&addr, "target-agent", cmd.request()?, json)
                     .await
@@ -299,9 +515,8 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run_service(config_path: PathBuf, identity_override: Option<PathBuf>) -> Result<()> {
-    let cfg = Config::load(&config_path).context("load configuration")?;
-    let _telemetry = idr_telemetry::init_binary(
+async fn run_service(cfg: Config, identity_override: Option<PathBuf>) -> Result<()> {
+    let mut telemetry = idr_telemetry::init_binary(
         "target-agent",
         env!("CARGO_PKG_VERSION"),
         idr_telemetry::BinaryDefaults {
@@ -314,6 +529,18 @@ async fn run_service(config_path: PathBuf, identity_override: Option<PathBuf>) -
 
     let fqhn = fqhn::canonicalize(&cfg.target.fqhn).context("canonicalize target FQHN")?;
     info!(%fqhn, "starting target-agent");
+
+    // Claim this profile's control endpoint before anything else: a second
+    // agent for the same profile exits here instead of running alongside.
+    let ipc = match idr_transfer::native::ipc::bind(ipc_addr(&cfg)?).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            error!(event = "agent.ipc.duplicate", error.message = %e, "another target-agent serves this profile");
+            drop(telemetry);
+            idr_telemetry::exit(EXIT_DUPLICATE);
+        }
+        Err(e) => return Err(e).context("bind local IPC"),
+    };
 
     let identity = TargetIdentity::load_or_generate(cfg.target.identity_key_path.as_deref())?;
     let network_caps = NetworkCapabilities::detect();
@@ -398,8 +625,11 @@ async fn run_service(config_path: PathBuf, identity_override: Option<PathBuf>) -
         }
         None => None,
     };
-    let (transfers_stop, transfers_stop_rx) = tokio::sync::watch::channel(false);
-    let transfers = start_transfers(&cfg, dp_identity.as_ref(), transfers_stop_rx)?;
+    let (ipc_stop, ipc_stop_rx) = tokio::sync::watch::channel(false);
+    let (transfers, transfer_control) = match start_transfers(&cfg, dp_identity.as_ref())? {
+        Some((endpoint, control)) => (Some(endpoint), Some(control)),
+        None => (None, None),
+    };
 
     let quic = Arc::new(QuicClient::new(
         bind,
@@ -430,6 +660,9 @@ async fn run_service(config_path: PathBuf, identity_override: Option<PathBuf>) -
     relay_manager.spawn_idle_worker();
 
     let webrtc_sessions = WebRtcSessionManager::new(cfg.webrtc.clone());
+    let sessions_for_ipc = webrtc_sessions.clone();
+    let metrics_for_ipc = metrics.clone();
+    let fqhn_for_ipc = fqhn.to_string();
     let connectors = Arc::new(idr_target::plugins::build_connector_registry(&cfg, &fqhn));
     info!(
         services = ?connectors.service_names(),
@@ -513,33 +746,88 @@ async fn run_service(config_path: PathBuf, identity_override: Option<PathBuf>) -
         tasks.push(tokio::spawn(async move { secondary_client.run().await }));
     }
 
-    let metrics_listen = cfg.telemetry.metrics_listen.clone();
-    let registry = metrics.registry().clone();
+    // Empty `metrics_listen` = no endpoint (desktop default, ADR-0020); `:0` is
+    // allowed so several agents never collide, and `agent_status` reports it.
+    let metrics_listen = cfg.telemetry.metrics_listen.trim().to_string();
+    let metrics_addr = if metrics_listen.is_empty() {
+        None
+    } else {
+        let listener = TcpListener::bind(&metrics_listen)
+            .await
+            .with_context(|| format!("bind metrics on {metrics_listen}"))?;
+        let addr = listener.local_addr()?.to_string();
+        info!(listen = %addr, "metrics HTTP listening");
+        let registry = metrics.registry().clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve_metrics(listener, registry).await {
+                error!(error = %e, "metrics server failed");
+            }
+        });
+        Some(addr)
+    };
+
+    let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel(1);
+    let control = Arc::new(AgentControl {
+        started_at: unix_now(),
+        flavor: cfg.ipc.flavor.trim().to_string(),
+        profile_id: cfg.ipc.profile_id.trim().to_string(),
+        fqhn: fqhn_for_ipc,
+        metrics: metrics_for_ipc,
+        sessions: sessions_for_ipc,
+        metrics_addr,
+        keep: std::sync::atomic::AtomicBool::new(false),
+        stop: stop_tx,
+        transfers: transfer_control,
+        leases: std::sync::Mutex::new(Vec::new()),
+        idle_shutdown: cfg
+            .runtime
+            .idle_shutdown_seconds
+            .filter(|s| *s > 0)
+            .map(std::time::Duration::from_secs),
+        idle_deadline: std::sync::Mutex::new(None),
+        stopped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let served = control.clone();
     tokio::spawn(async move {
-        if let Err(e) = serve_metrics(&metrics_listen, registry).await {
-            error!(error = %e, "metrics server failed");
+        if let Err(e) = ipc.serve(served, ipc_stop_rx).await {
+            warn!(event = "agent.ipc.failed", ipc.cmd = "serve", error.message = %e, "local IPC stopped");
         }
     });
+    tokio::spawn(control.clone().supervise());
 
-    signal::ctrl_c().await?;
-    let _ = transfers_stop.send(true);
+    // `stopping` reason for clients, `app.stopping` reason for the log.
+    let (stopping, log_reason) = tokio::select! {
+        r = signal::ctrl_c() => { r?; ("os", "signal") }
+        r = stop_rx.recv() => match r.unwrap_or("requested") {
+            "idle" => ("idle", "idle"),
+            _ => ("requested", "user"),
+        },
+    };
+    info!(reason = stopping, "target-agent stopping");
+    telemetry.set_stop_reason(log_reason);
+    control.stopping(stopping);
+    // ponytail: fixed 100 ms for lease writers to flush `stopping`; an ack would be exact.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let _ = ipc_stop.send(true);
     shutdown.begin_drain();
-    shutdown
-        .wait_grace_period(cfg.shutdown.grace_period())
-        .await;
+    // Drain: wait for active sessions to end, at most the grace period.
+    let drain_deadline = tokio::time::Instant::now() + cfg.shutdown.grace_period();
+    while control.sessions.active_count() > 0 && tokio::time::Instant::now() < drain_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     writer.shutdown().await?;
     for task in tasks {
-        let _ = task.await;
+        // A Presence client blocked on a live socket must not hold the exit.
+        let abort = task.abort_handle();
+        if tokio::time::timeout(std::time::Duration::from_secs(5), task).await.is_err() {
+            abort.abort();
+        }
     }
     info!("target-agent stopped");
     Ok(())
 }
 
-async fn serve_metrics(listen: &str, registry: prometheus::Registry) -> Result<()> {
-    let listener = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("bind metrics on {listen}"))?;
-    info!(listen, "metrics HTTP listening");
+async fn serve_metrics(listener: TcpListener, registry: prometheus::Registry) -> Result<()> {
     loop {
         let (mut socket, _) = listener.accept().await?;
         let body = {

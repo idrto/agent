@@ -41,6 +41,57 @@ pub struct Config {
     /// File transfer with verified Sources. Off unless enabled.
     #[serde(default)]
     pub file_transfer: FileTransferConfig,
+    /// Tokio runtime sizing (ADR-0020).
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+    /// Local control IPC identity: which environment and profile this agent serves (ADR-0020).
+    #[serde(default)]
+    pub ipc: IpcConfig,
+}
+
+/// Tokio runtime sizing (unset = Tokio's defaults, one worker per CPU) and
+/// the idle shutdown of a profile agent.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RuntimeConfig {
+    pub worker_threads: Option<usize>,
+    pub max_blocking_threads: Option<usize>,
+    /// Exit after this long with no client attached, no keep flag and no
+    /// active session (ADR-0020: the SDK writes 60). Unset = never: an agent
+    /// started the old way, as a child with no lease, must keep running.
+    pub idle_shutdown_seconds: Option<u64>,
+}
+
+/// Names this agent's IPC endpoint. Both empty = the legacy per-user name
+/// (`idr-target-agent-<SID>`), so an agent from before profiles keeps working.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IpcConfig {
+    /// Build flavor (`dev`, `staging`, `prod`): agents of different
+    /// environments never share an endpoint.
+    #[serde(default)]
+    pub flavor: String,
+    /// Opaque profile id (UUIDv7 from the SDK registry).
+    #[serde(default)]
+    pub profile_id: String,
+}
+
+impl IpcConfig {
+    /// `target-agent` (legacy) or `target-agent-<flavor>-<profile_id>`.
+    pub fn agent_name(&self) -> Result<String> {
+        let (f, p) = (self.flavor.trim(), self.profile_id.trim());
+        if f.is_empty() && p.is_empty() {
+            return Ok("target-agent".into());
+        }
+        let ok = |s: &str, max: usize| {
+            !s.is_empty()
+                && s.len() <= max
+                && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        anyhow::ensure!(
+            ok(f, 16) && ok(p, 64),
+            "[ipc] flavor and profile_id must both be set: lowercase letters, digits and -"
+        );
+        Ok(format!("target-agent-{f}-{p}"))
+    }
 }
 
 /// File transfer on this Target. Headless by default: an offer is denied unless
@@ -821,6 +872,9 @@ impl Config {
         if let Ok(v) = std::env::var("IDR_SQLITE_PATH") {
             self.sqlite.path = PathBuf::from(v);
         }
+        if let Ok(v) = std::env::var("IDR_WORKER_THREADS") {
+            self.runtime.worker_threads = v.parse().ok().filter(|n: &usize| *n > 0);
+        }
         if let Ok(v) = std::env::var("IDR_METRICS_LISTEN") {
             self.telemetry.metrics_listen = v;
         }
@@ -888,5 +942,40 @@ nginx_reload_command = ""
         );
         assert_eq!(acme.nginx_reload_command.as_deref(), Some(""));
         crate::acme::AcmeManager::new(acme).expect("SDK block starts the manager");
+    }
+}
+
+#[cfg(test)]
+mod profile_config_tests {
+    use super::*;
+
+    #[test]
+    fn ipc_name_is_legacy_without_profile() {
+        assert_eq!(IpcConfig::default().agent_name().unwrap(), "target-agent");
+    }
+
+    #[test]
+    fn ipc_name_carries_flavor_and_profile() {
+        let c: IpcConfig =
+            toml::from_str("flavor = 'dev'\nprofile_id = '0190f1a2-7b3c'").unwrap();
+        assert_eq!(c.agent_name().unwrap(), "target-agent-dev-0190f1a2-7b3c");
+    }
+
+    #[test]
+    fn ipc_name_rejects_half_or_unsafe_values() {
+        let half = IpcConfig { flavor: "dev".into(), profile_id: String::new() };
+        assert!(half.agent_name().is_err());
+        let bad = IpcConfig { flavor: "dev".into(), profile_id: "../x".into() };
+        assert!(bad.agent_name().is_err());
+        let upper = IpcConfig { flavor: "Prod".into(), profile_id: "a".into() };
+        assert!(upper.agent_name().is_err());
+    }
+
+    #[test]
+    fn runtime_defaults_to_tokio_defaults() {
+        let r: RuntimeConfig = toml::from_str("").unwrap();
+        assert!(r.worker_threads.is_none() && r.max_blocking_threads.is_none());
+        let r: RuntimeConfig = toml::from_str("worker_threads = 2").unwrap();
+        assert_eq!(r.worker_threads, Some(2));
     }
 }

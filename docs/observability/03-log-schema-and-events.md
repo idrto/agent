@@ -193,7 +193,7 @@ This is the minimum set that makes the scenarios in [05](05-investigation-scenar
 | `app.startup.completed` | INFO | `duration_ms`, `phase.*_ms` | Startup performance (replaces `timing phase=`) |
 | `app.lifecycle.changed` | INFO | `from`, `to` (resumed, paused, detached) | Mobile/desktop backgrounding explains drops |
 | `app.network.changed` | INFO | `network.type` (wifi, cellular, none), `network.metered` | Explains disconnects |
-| `app.stopping` | INFO | `reason` (user, signal, update, error) | Separates a clean exit from an **unclean exit**. A missing `app.stopping` means the run ended uncleanly: a crash, an OS kill, a power loss or a forced shutdown. Only a crash record proves a crash. |
+| `app.stopping` | INFO | `reason` (user, signal, update, error, idle: a profile agent's idle shutdown, ADR-0020) | Separates a clean exit from an **unclean exit**. A missing `app.stopping` means the run ended uncleanly: a crash, an OS kill, a power loss or a forced shutdown. Only a crash record proves a crash. |
 | `app.clock.offset_measured` | INFO | `clock.offset_ms`, `source` (billing Date header) | Cross-host timeline alignment |
 | `config.changed` | INFO | `key`, `from`, `to` (redacted) | |
 | `diag.records.dropped` | WARN | `count`, `bytes`, `reason` (queue_full, rate_limited, oversized) | Telemetry self-health |
