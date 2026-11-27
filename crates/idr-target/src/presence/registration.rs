@@ -20,6 +20,10 @@ pub fn build_registration(
     named_services: &[String],
 ) -> anyhow::Result<TargetRegistration> {
     let mut supported_transports = vec!["quic".into(), "ipv4".into(), "ipv6".into()];
+    if cfg.nginx.tunnel_enabled {
+        // Merged Relay may open browser tunnels on the Presence QUIC connection.
+        supported_transports.push(idr_protocol::CAP_RELAY_TUNNEL_V1.into());
+    }
     // Only advertise webrtc when the native feature is compiled in. Protocol/registration
     // types still compile without the feature so Presence/tests can exercise signaling.
     let webrtc = if cfg.webrtc.enabled && cfg!(feature = "webrtc") {

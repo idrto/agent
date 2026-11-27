@@ -22,6 +22,9 @@ pub mod webrtc_signaling;
 
 pub use billing_party::BillingPartyPair;
 
+/// `TargetRegistration.supported_transports` token: this Target serves browser
+/// tunnel bi-streams opened by the node on its Presence QUIC connection.
+pub const CAP_RELAY_TUNNEL_V1: &str = "relay_tunnel_v1";
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const ALPN_IDR_RELAY_V1: &[u8] = b"idr-relay-v1";
 pub const ALPN_IDR_PRESENCE_V1: &[u8] = b"idr-presence-v1";

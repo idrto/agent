@@ -254,6 +254,9 @@ impl PresenceWebSocketClient {
         info!(event = "presence.presence_connected", role = role_label, presence_id = %self.server.presence_id, transport = "quic");
         self.on_presence_registered(role_label);
 
+        // Merged Relay opens browser tunnel bi-streams on this same connection.
+        self.relay_manager.serve_presence_tunnels(&connection);
+
         let outbox = PresenceSignalingOutbox::from_quic(connection.clone());
         *self.signaling_outbox.lock().await = Some(outbox.clone());
 

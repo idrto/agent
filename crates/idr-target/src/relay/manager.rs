@@ -147,6 +147,19 @@ impl RelayConnectionManager {
         });
     }
 
+    /// Serve browser tunnels on the persistent Presence QUIC connection
+    /// (`relay_tunnel_v1`): the merged Relay opens bi-streams on it directly.
+    pub fn serve_presence_tunnels(&self, conn: &quinn::Connection) {
+        if let Some(nginx) = self.nginx.as_ref().filter(|n| n.tunnel_enabled) {
+            crate::tunnel::spawn_acceptor(
+                conn.clone(),
+                nginx.clone(),
+                self.expected_fqhn.clone(),
+                None,
+            );
+        }
+    }
+
     pub fn readiness(&self) -> Arc<RelayReadiness> {
         self.readiness.clone()
     }

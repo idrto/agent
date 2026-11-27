@@ -21,11 +21,14 @@ use idr_protocol::tunnel::{TunnelOpen, TunnelStreamKind};
 use idr_protocol::MAX_FRAME_BYTES;
 
 /// Accept opaque tunnel streams from Relay and bridge to local nginx.
+///
+/// `relay_conn` is the on-demand Relay connection record; `None` when the
+/// streams arrive on the persistent Presence connection (`relay_tunnel_v1`).
 pub fn spawn_acceptor(
     conn: quinn::Connection,
     nginx: Arc<NginxConfig>,
     expected_fqhn: String,
-    relay_conn: Arc<RelayConnection>,
+    relay_conn: Option<Arc<RelayConnection>>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -34,10 +37,14 @@ pub fn spawn_acceptor(
                     let nginx = nginx.clone();
                     let expected_fqhn = expected_fqhn.clone();
                     let relay_conn = relay_conn.clone();
-                    relay_conn.stream_opened();
+                    if let Some(c) = &relay_conn {
+                        c.stream_opened();
+                    }
                     tokio::spawn(async move {
                         let result = handle_tunnel_stream(send, recv, &nginx, &expected_fqhn).await;
-                        relay_conn.stream_closed();
+                        if let Some(c) = &relay_conn {
+                            c.stream_closed();
+                        }
                         if let Err(e) = result {
                             warn!(event = "target.tunnel_stream_ended", error.message = %e);
                         }
@@ -190,7 +197,12 @@ pub fn spawn_on_connection(
     expected_fqhn: String,
     relay_conn: Arc<RelayConnection>,
 ) {
-    spawn_acceptor(quic.connection().clone(), nginx, expected_fqhn, relay_conn);
+    spawn_acceptor(
+        quic.connection().clone(),
+        nginx,
+        expected_fqhn,
+        Some(relay_conn),
+    );
 }
 
 #[cfg(test)]
