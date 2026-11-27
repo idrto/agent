@@ -450,3 +450,82 @@ pub unsafe extern "C" fn idr_dp_sign_intermediate_ca(
         }
     })
 }
+
+// --- CA backup (ADR-0021) -------------------------------------------------------
+
+/// Shared body of the CA backup exports. Errors are `code: detail` and never
+/// contain key material.
+unsafe fn ca_backup_call(
+    out: *mut *mut c_char,
+    run: impl FnOnce() -> Result<Result<String, idr_dp::CaBackupError>, c_int>,
+) -> c_int {
+    if out.is_null() {
+        set_error("null argument");
+        return -1;
+    }
+    match run() {
+        Ok(Ok(s)) => write_cstring(out, s),
+        Ok(Err(e)) => {
+            set_error(e.to_string());
+            -3
+        }
+        Err(code) => code,
+    }
+}
+
+/// Encrypt this machine's CAs. `request_json` = `{local:{adminCa,zoneCas},
+/// entityId, package, createdAt}`; `out_file` = the `.idrca` file text.
+#[no_mangle]
+pub unsafe extern "C" fn idr_dp_ca_backup_export(
+    request_json: *const c_char,
+    password: *const c_char,
+    out_file: *mut *mut c_char,
+) -> c_int {
+    dp_guarded!("idr_dp_ca_backup_export", IDR_DP_ERR_PANIC, {
+        clear_error();
+        ca_backup_call(out_file, || {
+            Ok(idr_dp::export_backup_json(
+                arg(request_json, "request_json")?,
+                arg(password, "password")?,
+            ))
+        })
+    })
+}
+
+/// Plaintext header of a backup file (no password): `{entityId, package,
+/// createdAt, authorities:[{role, ski, zone}]}`.
+#[no_mangle]
+pub unsafe extern "C" fn idr_dp_ca_backup_inspect(
+    file: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    dp_guarded!("idr_dp_ca_backup_inspect", IDR_DP_ERR_PANIC, {
+        clear_error();
+        ca_backup_call(out_json, || {
+            Ok(idr_dp::inspect_backup_json(arg(file, "file")?))
+        })
+    })
+}
+
+/// Decrypt and validate a backup against server evidence and local context;
+/// `out_json` = `{adminCa, zoneCas}` to store. Nothing is returned on failure.
+#[no_mangle]
+pub unsafe extern "C" fn idr_dp_ca_backup_restore(
+    file: *const c_char,
+    password: *const c_char,
+    evidence_json: *const c_char,
+    context_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    dp_guarded!("idr_dp_ca_backup_restore", IDR_DP_ERR_PANIC, {
+        clear_error();
+        ca_backup_call(out_json, || {
+            Ok(idr_dp::restore_backup_json(
+                arg(file, "file")?,
+                arg(password, "password")?,
+                arg(evidence_json, "evidence_json")?,
+                arg(context_json, "context_json")?,
+            ))
+        })
+    })
+}

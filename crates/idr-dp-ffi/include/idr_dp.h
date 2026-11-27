@@ -29,6 +29,15 @@ int idr_dp_ca_cert_pem_from_jwk(const char *ca_private_jwk_json, const char *com
 int idr_dp_sign_csr(const char *csr_pem, const char *ca_private_jwk_json,
                     const char *issuer_ski, const char *host, char **out_json);
 
+/* CA backup (ADR-0021). Errors return -3 with idr_dp_last_error() = "code: detail". */
+/* request_json: {local:{adminCa,zoneCas}, entityId, package, createdAt}; out_file: .idrca text. */
+int idr_dp_ca_backup_export(const char *request_json, const char *password, char **out_file);
+/* out_json: {entityId, package, createdAt, authorities:[{role, ski, zone}]}. */
+int idr_dp_ca_backup_inspect(const char *file, char **out_json);
+/* out_json: {adminCa, zoneCas} to store, only when every check passes. */
+int idr_dp_ca_backup_restore(const char *file, const char *password, const char *evidence_json,
+                             const char *context_json, char **out_json);
+
 #ifdef __cplusplus
 }
 #endif

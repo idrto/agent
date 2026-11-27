@@ -358,6 +358,9 @@ events:
   target.state.changed:    { kind: event, level: INFO, attrs: [from, to, since_ms], owner: idr_target, note: "since_ms = time spent in the previous state" }
   target.attention.raised: { kind: event, level: WARN, attrs: [code, status, agent_status], owner: idr_target }
   target.attention.cleared: { kind: event, level: INFO, attrs: [code], owner: idr_target }
+  target.ca_backup.exported:       { kind: event, level: INFO, attrs: [count], owner: idr_target, note: "encrypted CA backup written (ADR-0021); count = CA keys in it" }
+  target.ca_backup.restored:       { kind: event, level: INFO, attrs: [count], owner: idr_target, note: "CA backup validated and stored (ADR-0021)" }
+  target.ca_backup.restore_failed: { kind: event, level: WARN, attrs: [reason], owner: idr_target, note: "restore refused; reason = Rust error code, no detail" }
   target.tls.changed:      { kind: event, level: INFO, attrs: [from, to], owner: idr_target }
   target.agent.launching:  { kind: event, level: INFO, attrs: [], owner: idr_target }
   agent.status.changed:    { kind: event, level: INFO, attrs: [from, to], owner: idr_target }

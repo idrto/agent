@@ -3,6 +3,7 @@
 //! Wraps [`dp_rust`] / [`dp_rust_mtls`]. Persistence stays host-owned
 //! (Dart: `flutter_secure_storage`; Rust service: inject identity at start).
 
+mod ca_backup;
 mod crypto;
 mod frame;
 mod identity;
@@ -16,6 +17,12 @@ pub use dp_rust_mtls::{
     MtlsClientMaterial, MtlsError,
 };
 
+pub use ca_backup::{
+    export_backup, export_backup_json, inspect_backup, inspect_backup_json, restore_backup,
+    restore_backup_json, AdminCa, BackupHeader, CaBackupError, EvidenceCaller, EvidenceCredential,
+    HeaderAuthority, LocalCas, RecoveryEvidence, RestoreContext, ZoneCa, BACKUP_FORMAT,
+    BACKUP_VERSION,
+};
 pub use crypto::{
     build_csr, ca_cert_pem_from_jwk_json, generate_ed25519_json, generate_ed25519_material, sign,
     sign_csr_with_ca_jwk, sign_csr_with_ca_jwk_json, sign_csr_with_issuer_chain,
