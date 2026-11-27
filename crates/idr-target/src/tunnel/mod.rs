@@ -20,6 +20,14 @@ use crate::relay::arena::RelayConnection;
 use idr_protocol::tunnel::{TunnelOpen, TunnelStreamKind};
 use idr_protocol::MAX_FRAME_BYTES;
 
+/// Relay tunnel streams open in this agent (browser traffic, ACME challenges).
+static OPEN_STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Open relay tunnel streams; the idle grace treats them as activity.
+pub fn open_streams() -> usize {
+    OPEN_STREAMS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Accept opaque tunnel streams from Relay and bridge to local nginx.
 pub fn spawn_acceptor(
     conn: quinn::Connection,
@@ -35,8 +43,10 @@ pub fn spawn_acceptor(
                     let expected_fqhn = expected_fqhn.clone();
                     let relay_conn = relay_conn.clone();
                     relay_conn.stream_opened();
+                    OPEN_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tokio::spawn(async move {
                         let result = handle_tunnel_stream(send, recv, &nginx, &expected_fqhn).await;
+                        OPEN_STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         relay_conn.stream_closed();
                         if let Err(e) = result {
                             warn!(event = "target.tunnel_stream_ended", error.message = %e);

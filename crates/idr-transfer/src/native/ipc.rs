@@ -257,6 +257,47 @@ pub async fn serve(
     bind(addr).await?.serve(handler, shutdown).await
 }
 
+/// Exclusive claim on an agent's folder, held for the life of the process and
+/// released by the OS on exit or crash. Catches two agents on one folder that
+/// use different pipe names (a legacy `[ipc]`-less config next to a profile
+/// one), which the pipe check alone can't see (ADR-0020).
+pub struct DirClaim(#[allow(dead_code)] std::fs::File);
+
+/// Claims `dir/agent.instance.lock`; `AddrInUse` when another process holds it.
+pub fn claim_dir(dir: &std::path::Path) -> io::Result<DirClaim> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("agent.instance.lock");
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Share mode 0: nobody else can open the file while it is held.
+        open.share_mode(0).open(&path).map(DirClaim).map_err(|e| {
+            // ERROR_SHARING_VIOLATION: another agent holds it.
+            if e.raw_os_error() == Some(32) {
+                in_use(path.display())
+            } else {
+                e
+            }
+        })
+    }
+    #[cfg(unix)]
+    {
+        let f = open.open(&path)?;
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+            |e| {
+                if e == rustix::io::Errno::WOULDBLOCK {
+                    in_use(path.display())
+                } else {
+                    io::Error::from(e)
+                }
+            },
+        )?;
+        Ok(DirClaim(f))
+    }
+}
+
 fn in_use(detail: impl std::fmt::Display) -> io::Error {
     io::Error::new(
         io::ErrorKind::AddrInUse,
@@ -548,6 +589,18 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_claim_per_folder_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = claim_dir(dir.path()).unwrap();
+        let second = claim_dir(dir.path()).err().expect("folder already claimed");
+        assert_eq!(second.kind(), io::ErrorKind::AddrInUse);
+        drop(first);
+        claim_dir(dir.path()).expect("released on drop");
+        let other = tempfile::tempdir().unwrap();
+        claim_dir(other.path()).expect("other folders are independent");
+    }
 
     struct Echo;
 

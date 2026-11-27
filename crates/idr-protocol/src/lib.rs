@@ -32,3 +32,8 @@ pub const MAX_SIGNALING_BYTES: usize = 16 * 1024;
 pub const MAX_WEBRTC_SIGNALING_BYTES: usize = 256 * 1024;
 pub const MAX_SDP_BYTES: usize = 128 * 1024;
 pub const MAX_ICE_CANDIDATE_BYTES: usize = 8 * 1024;
+/// QUIC application close code: Presence closed this Target connection because
+/// the same host (FQHN, role, identity) registered again on another connection.
+/// The Target must not reconnect at once: another agent with this identity runs
+/// (ADR-0020). Older agents treat it like any close.
+pub const CLOSE_SUPERSEDED: u32 = 0x10;

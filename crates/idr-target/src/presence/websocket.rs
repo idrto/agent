@@ -12,6 +12,29 @@ use tokio_tungstenite::{
 };
 use tracing::{debug, error, info, warn};
 
+/// Why a Presence session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    /// Closed or lost: reconnect with the normal backoff.
+    Closed,
+    /// The entitlement JWT changed: re-register at once.
+    Rotated,
+    /// Presence replaced this registration with another of the same host:
+    /// another agent with this identity runs (ADR-0020). Back off long.
+    Superseded,
+}
+
+/// Backoff after a "superseded" close: grows while it repeats, so two agents
+/// with one identity flap at most every few minutes instead of constantly.
+const SUPERSEDED_BACKOFF_MIN: Duration = Duration::from_secs(60);
+const SUPERSEDED_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// Presence closed the connection with [`idr_protocol::CLOSE_SUPERSEDED`].
+fn closed_as_superseded(e: &quinn::ConnectionError) -> bool {
+    matches!(e, quinn::ConnectionError::ApplicationClosed(c)
+        if c.error_code == quinn::VarInt::from_u32(idr_protocol::CLOSE_SUPERSEDED))
+}
+
 use crate::config::{Config, PresenceConfig};
 use crate::identity::TargetIdentity;
 use crate::network::NetworkCapabilities;
@@ -116,6 +139,7 @@ impl PresenceWebSocketClient {
             idr_protocol::signaling::PresenceRole::Secondary => "secondary",
         };
         let mut backoff = self.cfg.reconnect_initial();
+        let mut superseded_backoff = SUPERSEDED_BACKOFF_MIN;
         let mut last_caps = NetworkCapabilities::detect();
         loop {
             if self.shutdown.is_draining() {
@@ -147,7 +171,35 @@ impl PresenceWebSocketClient {
                 _ = self.shutdown.wait_for_drain() => break,
             };
             match attempt {
-                Ok(true) => {
+                Ok(SessionEnd::Superseded) => {
+                    self.metrics
+                        .presence_connected
+                        .with_label_values(&[role_label])
+                        .set(0);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    self.metrics
+                        .presence_superseded_at
+                        .with_label_values(&[role_label])
+                        .set(now);
+                    let wait = superseded_backoff;
+                    if wait == SUPERSEDED_BACKOFF_MIN {
+                        // Once per streak: the repeats only lengthen the wait.
+                        error!(event = "presence.registration_superseded", role = role_label, error.type = "superseded", backoff_ms = wait.as_millis() as u64, "another agent with this host's identity registered with Presence; backing off");
+                    } else {
+                        debug!(event = "presence.registration_superseded_again", role = role_label, backoff_ms = wait.as_millis() as u64);
+                    }
+                    superseded_backoff = (superseded_backoff * 2).min(SUPERSEDED_BACKOFF_MAX);
+                    backoff = self.cfg.reconnect_initial();
+                    tokio::select! {
+                        _ = sleep(wait) => {}
+                        _ = self.shutdown.wait_for_drain() => break,
+                    }
+                    continue;
+                }
+                Ok(SessionEnd::Rotated) => {
                     // Presence drops a closed connection's registration about 1s later,
                     // keyed by identity only: wait that out so it can't drop the new one.
                     backoff = self.cfg.reconnect_initial();
@@ -157,7 +209,8 @@ impl PresenceWebSocketClient {
                     }
                     continue;
                 }
-                Ok(false) => {
+                Ok(SessionEnd::Closed) => {
+                    superseded_backoff = SUPERSEDED_BACKOFF_MIN;
                     if self.shutdown.is_draining() {
                         break;
                     }
@@ -180,13 +233,13 @@ impl PresenceWebSocketClient {
         Ok(())
     }
 
-    /// `Ok(true)`: the entitlement JWT was rotated and the connection closed to
-    /// re-register with it.
+    /// How the session ended; `Rotated` means the entitlement JWT changed and
+    /// the connection closed to re-register with it.
     async fn connect_with_fallback(
         &self,
         role_label: &'static str,
         network: &PresenceNetworkCaps,
-    ) -> Result<bool> {
+    ) -> Result<SessionEnd> {
         let attempts = build_transport_attempts(&self.server, network, self.cfg.prefer_quic);
         if attempts.is_empty() {
             anyhow::bail!("no compatible presence transports");
@@ -226,7 +279,7 @@ impl PresenceWebSocketClient {
                 }
             };
             match result {
-                Ok(rotated) => return Ok(rotated),
+                Ok(end) => return Ok(end),
                 Err(e) => {
                     warn!(event = "presence.presence_transport_failed", transport = label, error.message = %e);
                     last_err = Some(e);
@@ -242,7 +295,7 @@ impl PresenceWebSocketClient {
         addr: std::net::SocketAddr,
         reg_json: &str,
         jwt: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<SessionEnd> {
         let connection = self
             .quic_client
             .connect_persistent(&self.server, addr, reg_json, self.cfg.connect_timeout())
@@ -274,17 +327,23 @@ impl PresenceWebSocketClient {
                         }
                         Err(e) => {
                             debug!(event = "presence.presence_quic_accept_uni_ended", error.message = ?e);
+                            if closed_as_superseded(&e) {
+                                return Ok(SessionEnd::Superseded);
+                            }
                             break;
                         }
                     }
                 }
                 reason = connection.closed() => {
                     debug!(event = "presence.presence_quic_closed", reason = ?reason);
+                    if closed_as_superseded(&reason) {
+                        return Ok(SessionEnd::Superseded);
+                    }
                     break;
                 }
                 _ = self.entitlement_rotated(jwt) => {
                     connection.close(0u32.into(), b"entitlement rotated");
-                    return Ok(true);
+                    return Ok(SessionEnd::Rotated);
                 }
                 _ = shutdown.wait_for_drain() => {
                     self.send_unregister_if_connected().await;
@@ -292,7 +351,7 @@ impl PresenceWebSocketClient {
                 }
             }
         }
-        Ok(false)
+        Ok(SessionEnd::Closed)
     }
 
     /// Resolves once the entitlement JWT on disk differs from the registered one.
@@ -315,7 +374,7 @@ impl PresenceWebSocketClient {
         role_label: &'static str,
         reg_json: &str,
         jwt: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<SessionEnd> {
         let mut request = self
             .server
             .wss_url
@@ -373,7 +432,7 @@ impl PresenceWebSocketClient {
                 _ = self.entitlement_rotated(jwt) => {
                     // Last sender gone: the writer task ends and the socket closes now.
                     *self.signaling_outbox.lock().await = None;
-                    return Ok(true);
+                    return Ok(SessionEnd::Rotated);
                 }
                 _ = self.shutdown.wait_for_drain() => {
                     self.send_unregister_if_connected().await;
@@ -381,7 +440,7 @@ impl PresenceWebSocketClient {
                 }
             }
         }
-        Ok(false)
+        Ok(SessionEnd::Closed)
     }
 
     async fn send_unregister_if_connected(&self) {
@@ -712,5 +771,24 @@ fn result_label(code: CommandResultCode) -> &'static str {
         CommandResultCode::Failed => "failed",
         CommandResultCode::Expired => "expired",
         CommandResultCode::Offline => "offline",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closed_as_superseded;
+
+    fn app_close(code: u32) -> quinn::ConnectionError {
+        quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: quinn::VarInt::from_u32(code),
+            reason: bytes::Bytes::from_static(b"x"),
+        })
+    }
+
+    #[test]
+    fn only_the_superseded_code_counts() {
+        assert!(closed_as_superseded(&app_close(idr_protocol::CLOSE_SUPERSEDED)));
+        assert!(!closed_as_superseded(&app_close(0)), "a normal close reconnects at once");
+        assert!(!closed_as_superseded(&quinn::ConnectionError::TimedOut));
     }
 }

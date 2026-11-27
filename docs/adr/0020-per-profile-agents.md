@@ -248,6 +248,10 @@ A client must never resurrect an agent that was stopped on purpose, and must alw
 | Leases: one per attached connection, released when the client disconnects or crashes | Done, tested: killing the client process released the lease, and the idle grace then stopped the agent |
 | `stopping` event before every intentional exit (`requested`, `idle`, `os`), always the last event | Done, tested |
 | 60 s idle grace (`[runtime] idle_shutdown_seconds`, opt-in) | Done, tested: exits within about 1 s of the grace with no client; held by a lease or keep; never fires when unset |
+| Idle grace counts serving work: open relay tunnel streams and a running ACME order, besides sessions (fix plan A-1). `agent_status` adds `relay_streams_active` and `acme_in_progress` (approved 2026-11-27) | Done, unit-tested |
+| Folder claim `agent.instance.lock`: a second agent on one profile folder exits 3 even under another pipe name, logs `agent.instance.duplicate` (A-8) | Done, tested end-to-end |
+| Presence closes a replaced registration with QUIC code `CLOSE_SUPERSEDED` (0x10) and logs `duplicate_target_suspected` on repeated replacement from another address; the agent backs off 60 s doubling to 10 min and reports `presence[].superseded` for 15 min (S-7, A-7; approved 2026-11-27) | Done, unit-tested |
+| Migration and the migrated profile refuse to run next to a pre-profile agent (`LegacyAgentRunning`); the GUI offers Stop with confirmation, the CLI `idr profiles stop-legacy` (K-4, G-4) | Done, tested end-to-end |
 | `agent_reload` | Not started |
 | Lazy TURN probe and libdatachannel | Not started |
 | **SDK:** `ProfileRegistry` (UUIDv7 ids, unique labels, account keys from stable ids, desired and keep, OS-locked atomic writes, rebuild from `profile.json`, newer schema refused) | Done, unit-tested |

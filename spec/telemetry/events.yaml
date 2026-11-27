@@ -118,6 +118,7 @@ events:
   agent.ipc.request:              { kind: span,  level: DEBUG, attrs: [ipc.cmd], owner: any }
   agent.ipc.failed:               { kind: event, level: WARN,  attrs: [ipc.cmd], owner: any }
   agent.ipc.duplicate:            { kind: event, level: ERROR, attrs: [], owner: any, note: "another agent already serves this profile's IPC endpoint; this one exits with code 3 (ADR-0020)" }
+  agent.instance.duplicate:       { kind: event, level: ERROR, attrs: [], owner: any, note: "another agent holds this profile folder's agent.instance.lock (e.g. a legacy-pipe agent on the same folder); this one exits with code 3 (ADR-0020)" }
   target.agent.start:             { kind: span,  level: INFO,  attrs: [], owner: idr_target }
   target.agent.start_requested:   { kind: event, level: INFO,  attrs: [target.fqhn], owner: idr_target }
   target.agent.start_skipped:     { kind: event, level: INFO,  attrs: [reason], owner: idr_target }
@@ -223,6 +224,8 @@ events:
   presence.quic_push_read_failed: { kind: event, level: ERROR, attrs: [error.message], owner: idr-target }
   presence.presence_quic_accept_uni_ended: { kind: event, level: DEBUG, attrs: [error.message], owner: idr-target }
   presence.presence_quic_closed: { kind: event, level: DEBUG, attrs: [reason], owner: idr-target }
+  presence.registration_superseded: { kind: event, level: ERROR, attrs: [role, error.type, backoff_ms], owner: idr-target, note: "Presence closed this role with CLOSE_SUPERSEDED: another agent with this host's identity registered; once per streak, then back off 60 s doubling to 10 min (ADR-0020)" }
+  presence.registration_superseded_again: { kind: event, level: DEBUG, attrs: [role, backoff_ms], owner: idr-target }
   presence.entitlement_jwt_rotated_re_registering_with: { kind: event, level: INFO, attrs: [], owner: idr-target }
   presence.handle_presence_message_failed: { kind: event, level: ERROR, attrs: [error.message], owner: idr-target }
   presence.skip_unregister_target_presence_connection_already: { kind: event, level: DEBUG, attrs: [], owner: idr-target }

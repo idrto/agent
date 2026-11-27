@@ -15,6 +15,8 @@ macro_rules! register_metric {
 pub struct Metrics {
     registry: Registry,
     pub presence_connected: IntGaugeVec,
+    /// Unix seconds of the last "superseded" close per role (0 = never).
+    pub presence_superseded_at: IntGaugeVec,
     pub signaling_commands_total: IntCounterVec,
     pub signaling_duplicates_total: IntCounter,
     pub relay_connections: IntGaugeVec,
@@ -44,6 +46,16 @@ impl Metrics {
         )
         .expect("create idr_target_presence_connected");
         register_metric!(registry, presence_connected);
+
+        let presence_superseded_at = IntGaugeVec::new(
+            opts!(
+                "idr_target_presence_superseded_at",
+                "Unix time Presence last closed this role as superseded by another registration of the same host"
+            ),
+            &["role"],
+        )
+        .expect("create idr_target_presence_superseded_at");
+        register_metric!(registry, presence_superseded_at);
 
         let signaling_commands_total = IntCounterVec::new(
             opts!(
@@ -153,6 +165,7 @@ impl Metrics {
         Self {
             registry,
             presence_connected,
+            presence_superseded_at,
             signaling_commands_total,
             signaling_duplicates_total,
             relay_connections,

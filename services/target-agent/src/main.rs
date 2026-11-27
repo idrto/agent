@@ -283,6 +283,21 @@ struct AgentControl {
 /// Bumped when `agent_status` fields change incompatibly.
 const IPC_VERSION: u32 = 1;
 
+/// How long `presence[].superseded` stays true after Presence closed that role
+/// as superseded: longer than the agent's longest back-off (10 min), so the
+/// apps keep showing it while two agents with one identity flap.
+const SUPERSEDED_SHOWN_SECS: u64 = 15 * 60;
+
+/// True when Presence superseded this role within [`SUPERSEDED_SHOWN_SECS`].
+fn superseded_recently(at: u64, now: u64) -> bool {
+    at > 0 && now.saturating_sub(at) < SUPERSEDED_SHOWN_SECS
+}
+
+/// Work the idle grace must never cut (ADR-0020 U7).
+fn serving(sessions: u32, relay_streams: usize, acme_order: bool) -> bool {
+    sessions > 0 || relay_streams > 0 || acme_order
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -331,7 +346,12 @@ impl AgentControl {
             .iter()
             .map(|role| {
                 let g = self.metrics.presence_connected.with_label_values(&[role]).get();
-                serde_json::json!({ "role": role, "connected": g == 1 })
+                let at = self.metrics.presence_superseded_at.with_label_values(&[role]).get();
+                serde_json::json!({
+                    "role": role,
+                    "connected": g == 1,
+                    "superseded": superseded_recently(at as u64, unix_now()),
+                })
             })
             .collect();
         serde_json::json!({
@@ -344,6 +364,8 @@ impl AgentControl {
             "fqhn": self.fqhn,
             "presence": presence,
             "sessions_active": self.sessions.active_count(),
+            "relay_streams_active": idr_target::tunnel::open_streams(),
+            "acme_in_progress": idr_target::acme::order_in_progress(),
             "leases": self.lease_count(),
             "keep": self.keep.load(Ordering::Relaxed),
             "idle_shutdown_seconds": self.idle_shutdown.map(|d| d.as_secs()),
@@ -353,9 +375,11 @@ impl AgentControl {
     }
 
     /// Pushes `status` to attached clients when it changes, and runs the idle
-    /// grace: with no lease, no keep flag and no active session for
-    /// `idle_shutdown`, the agent stops with reason `idle`. An active session
-    /// resets the grace, so automatic shutdown never cuts one (ADR-0020 U7).
+    /// grace: with no lease, no keep flag and no serving work for
+    /// `idle_shutdown`, the agent stops with reason `idle`. Serving work is an
+    /// active session, an open relay tunnel stream (browser traffic, ACME
+    /// challenges) or a running certificate order; any of them resets the
+    /// grace, so automatic shutdown never cuts one (ADR-0020 U7).
     // ponytail: 1 s polling, not change notifications; a status push lags up to 1 s.
     async fn supervise(self: Arc<Self>) {
         use std::sync::atomic::Ordering;
@@ -367,7 +391,11 @@ impl AgentControl {
             if let Some(grace) = self.idle_shutdown {
                 let idle = self.lease_count() == 0
                     && !self.keep.load(Ordering::Relaxed)
-                    && self.sessions.active_count() == 0;
+                    && !serving(
+                        self.sessions.active_count(),
+                        idr_target::tunnel::open_streams(),
+                        idr_target::acme::order_in_progress(),
+                    );
                 if idle {
                     let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
                     *lock(&self.idle_deadline) = Some(unix_now() + grace.saturating_sub(since.elapsed()).as_secs());
@@ -498,7 +526,11 @@ async fn async_main(
         }
         Commands::Run => {
             let cfg = service_cfg.context("configuration not loaded")?;
-            run_service(cfg, cli.identity).await
+            let dir = match cli.config.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            run_service(cfg, cli.identity, dir).await
         }
         Commands::Transfer { json, cmd } => {
             let cfg = Config::load(&cli.config).context("load configuration")?;
@@ -515,7 +547,11 @@ async fn async_main(
     }
 }
 
-async fn run_service(cfg: Config, identity_override: Option<PathBuf>) -> Result<()> {
+async fn run_service(
+    cfg: Config,
+    identity_override: Option<PathBuf>,
+    config_dir: PathBuf,
+) -> Result<()> {
     let mut telemetry = idr_telemetry::init_binary(
         "target-agent",
         env!("CARGO_PKG_VERSION"),
@@ -530,8 +566,19 @@ async fn run_service(cfg: Config, identity_override: Option<PathBuf>) -> Result<
     let fqhn = fqhn::canonicalize(&cfg.target.fqhn).context("canonicalize target FQHN")?;
     info!(%fqhn, "starting target-agent");
 
-    // Claim this profile's control endpoint before anything else: a second
-    // agent for the same profile exits here instead of running alongside.
+    // Claim this profile's folder, then its control endpoint, before anything
+    // else: a second agent for the same profile exits here instead of running
+    // alongside. The folder claim also catches a second agent that uses a
+    // different pipe name for the same folder (legacy vs profile config).
+    let _folder = match idr_transfer::native::ipc::claim_dir(&config_dir) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            error!(event = "agent.instance.duplicate", error.type = "duplicate_agent", error.message = %e, "another target-agent uses this profile folder");
+            drop(telemetry);
+            idr_telemetry::exit(EXIT_DUPLICATE);
+        }
+        Err(e) => return Err(e).context("claim agent folder"),
+    };
     let ipc = match idr_transfer::native::ipc::bind(ipc_addr(&cfg)?).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -843,5 +890,26 @@ async fn serve_metrics(listener: TcpListener, registry: prometheus::Registry) ->
         );
         socket.write_all(response.as_bytes()).await?;
         socket.write_all(&body).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serving;
+
+    #[test]
+    fn any_serving_work_holds_the_idle_grace() {
+        assert!(!serving(0, 0, false), "nothing running: idle");
+        assert!(serving(1, 0, false), "a WebRTC session");
+        assert!(serving(0, 1, false), "an open relay tunnel stream");
+        assert!(serving(0, 0, true), "a certificate order");
+    }
+
+    #[test]
+    fn superseded_shows_for_fifteen_minutes() {
+        use super::superseded_recently;
+        assert!(!superseded_recently(0, 1_000_000), "never superseded");
+        assert!(superseded_recently(1_000_000, 1_000_000 + 60));
+        assert!(!superseded_recently(1_000_000, 1_000_000 + 15 * 60));
     }
 }
