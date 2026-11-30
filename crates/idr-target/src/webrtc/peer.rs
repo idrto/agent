@@ -454,6 +454,28 @@ mod tests {
         assert!(PeerConfig::default().event_queue_capacity >= needed);
     }
 
+    /// Presence's TURN username (expiry:session:source:billing tag) is ~300 chars and its
+    /// nodes have IPv6 URLs; libdatachannel's URL parser must accept both (MSVC regex).
+    #[test]
+    fn prod_shaped_turn_urls_create_a_peer() {
+        let server = IceServer {
+            urls: vec![
+                "turn:169.58.110.93:3478".into(),
+                "turn:[2a02:c207:2348:439::1]:3478".into(),
+            ],
+            username: Some(format!(
+                "1764520000:ae092a72-c81f-45fe-80c4-1ac2963a00b7:{}",
+                "t".repeat(260)
+            )),
+            credential: Some("Zm9vYmFy+/=".into()),
+        };
+        NativePeerSession::new(PeerConfig {
+            ice_servers: vec![server],
+            ..PeerConfig::default()
+        })
+        .expect("libdatachannel rejected a prod-shaped TURN server");
+    }
+
     /// B3: a dropped callback event must end the session, never be skipped silently.
     #[tokio::test]
     async fn queue_overflow_is_fatal() {
