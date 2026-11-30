@@ -51,6 +51,30 @@ pub fn http01_key_authorization(token: &str) -> Option<String> {
     http01_tokens().read().ok()?.get(token).cloned()
 }
 
+/// Certificate orders running in this agent (one agent per profile, ADR-0020).
+static ORDERS_IN_PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True while an ACME order runs: the idle grace must not stop the agent mid-issuance.
+pub fn order_in_progress() -> bool {
+    ORDERS_IN_PROGRESS.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Counts one running order; dropped on every exit path.
+struct OrderGuard;
+
+impl OrderGuard {
+    fn enter() -> Self {
+        ORDERS_IN_PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for OrderGuard {
+    fn drop(&mut self) {
+        ORDERS_IN_PROGRESS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Removes an order's tokens from the map on every exit path.
 struct TokenGuard(Vec<String>);
 
@@ -169,6 +193,7 @@ impl AcmeManager {
             return Ok(EnsureOutcome::NotDue);
         }
 
+        let _order = OrderGuard::enter();
         info!(event = "target.acme_requesting_certificate_for_custom_domain", domain = %domain);
         self.write_status(domain, "issuing", None).await;
         let directory = if self.cfg.staging {
@@ -725,6 +750,20 @@ server {{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_order_counts_until_it_ends() {
+        let before = ORDERS_IN_PROGRESS.load(std::sync::atomic::Ordering::Relaxed);
+        {
+            let _order = OrderGuard::enter();
+            assert!(order_in_progress());
+        }
+        assert_eq!(
+            ORDERS_IN_PROGRESS.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "the guard releases on drop"
+        );
+    }
 
     #[test]
     fn rejects_bad_tokens() {

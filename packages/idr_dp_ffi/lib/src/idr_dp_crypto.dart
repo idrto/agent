@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 
+import 'ca_backup.dart';
 import 'crypto.dart';
 
 typedef _FreeC = Void Function(Pointer<Utf8>);
@@ -36,7 +37,7 @@ typedef _In4Out1D = int Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
     Pointer<Utf8>, Pointer<Pointer<Utf8>>);
 
 /// [IdrCrypto] over the `idr_dp_*` C ABI.
-class IdrDpCrypto implements IdrCrypto {
+class IdrDpCrypto implements IdrCrypto, IdrCaBackupNative {
   IdrDpCrypto.fromLibrary(DynamicLibrary lib)
       : _lib = lib,
         _free = lib.lookupFunction<_FreeC, _FreeD>('idr_dp_string_free'),
@@ -212,6 +213,51 @@ class IdrDpCrypto implements IdrCrypto {
                       parentCommonName,
                       (parentCn) => _call((out) => _signIntermediate(
                           child, childCn, parent, parentCn, out))))));
+
+  late final _In2Out1D _caExport = _lib
+      .lookupFunction<_In2Out1C, _In2Out1D>('idr_dp_ca_backup_export');
+  late final _In1Out1D _caInspect = _lib
+      .lookupFunction<_In1Out1C, _In1Out1D>('idr_dp_ca_backup_inspect');
+  late final _In4Out1D _caRestore = _lib
+      .lookupFunction<_In4Out1C, _In4Out1D>('idr_dp_ca_backup_restore');
+
+  @override
+  String caBackupExport(
+          {required String requestJson, required String password}) =>
+      _caCall(() => _withUtf8(
+          requestJson,
+          (r) => _withUtf8(
+              password, (p) => _call((out) => _caExport(r, p, out)))));
+
+  @override
+  String caBackupInspect(String file) => _caCall(
+      () => _withUtf8(file, (f) => _call((out) => _caInspect(f, out))));
+
+  @override
+  String caBackupRestore({
+    required String file,
+    required String password,
+    required String evidenceJson,
+    required String contextJson,
+  }) =>
+      _caCall(() => _withUtf8(
+          file,
+          (f) => _withUtf8(
+              password,
+              (p) => _withUtf8(
+                  evidenceJson,
+                  (e) => _withUtf8(contextJson,
+                      (c) => _call((out) => _caRestore(f, p, e, c, out)))))));
+
+  /// Rust refusals (rc -3) carry a stable `code: detail`.
+  String _caCall(String Function() f) {
+    try {
+      return f();
+    } on IdrDpException catch (e) {
+      if (e.code == -3) throw CaBackupException.fromNative(e.message);
+      rethrow;
+    }
+  }
 
   T _withUtf8<T>(String s, T Function(Pointer<Utf8>) f) {
     final p = s.toNativeUtf8();
