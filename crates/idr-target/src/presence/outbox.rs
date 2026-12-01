@@ -37,7 +37,21 @@ impl PresenceSignalingOutbox {
         }
     }
 
+    /// Queues `json` on its own QUIC stream and returns without waiting for Presence
+    /// to acknowledge it (QUIC still delivers it reliably). Each wait cost a full
+    /// round trip, and session signaling sends from the loop that also serves the
+    /// DataChannel, so offer acks, candidates and the Active ack stalled the session.
     pub async fn send_json(&self, json: &str) -> Result<()> {
+        self.send(json, false).await
+    }
+
+    /// Like [`Self::send_json`], but waits until Presence has the whole message. Use it
+    /// before closing the connection (unregister), where an unacknowledged stream is lost.
+    pub async fn send_json_delivered(&self, json: &str) -> Result<()> {
+        self.send(json, true).await
+    }
+
+    async fn send(&self, json: &str, wait_delivered: bool) -> Result<()> {
         match self {
             Self::Quic { connection } => {
                 // Prefer WebRTC-sized frames when payload exceeds normal signaling max.
@@ -55,7 +69,9 @@ impl PresenceSignalingOutbox {
                     .await
                     .context("write signaling frame")?;
                 send.finish().context("finish signaling bi-stream")?;
-                let _ = send.stopped().await;
+                if wait_delivered {
+                    let _ = send.stopped().await;
+                }
             }
             Self::Wss(tx) => {
                 tx.send(json.to_string())

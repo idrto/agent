@@ -144,7 +144,7 @@ mod tests {
                 .block_on(async move {
                     let scheduler = IdleScheduler::new(Metrics::new());
                     if cancel_scheduled {
-                        let handle = GenerationalHandle::encode(1, 1);
+                        let handle = GenerationalHandle::encode(1, 2); // generations 0/1 are table sentinels
                         scheduler.schedule(handle, Duration::from_secs(30));
                         scheduler.cancel(handle);
                     }
@@ -178,7 +178,7 @@ mod tests {
     #[tokio::test]
     async fn scheduled_timer_still_expires() {
         let scheduler = IdleScheduler::new(Metrics::new());
-        let handle = GenerationalHandle::encode(1, 1);
+        let handle = GenerationalHandle::encode(1, 2); // generations 0/1 are table sentinels
         let mut expired = scheduler.expired_tx.subscribe();
         scheduler.schedule(handle, Duration::from_millis(1));
         let actual = tokio::time::timeout(Duration::from_secs(2), expired.recv())

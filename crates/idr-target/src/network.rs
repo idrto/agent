@@ -54,8 +54,19 @@ pub fn quic_bind_addr(caps: NetworkCapabilities) -> SocketAddr {
     }
 }
 
+/// The family is usable when a socket binds *and* the OS has a route out. A bind
+/// alone succeeds for IPv6 on hosts without IPv6 connectivity, and Presence QUIC
+/// then sat out its full connect timeout on an unreachable address. `connect` on
+/// UDP sends nothing: it only resolves the route and fails at once without one.
 fn probe_udp(bind: IpAddr) -> bool {
-    UdpSocket::bind(SocketAddr::new(bind, 0)).is_ok()
+    let Ok(socket) = UdpSocket::bind(SocketAddr::new(bind, 0)) else {
+        return false;
+    };
+    let public: IpAddr = match bind {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
+    };
+    socket.connect(SocketAddr::new(public, 53)).is_ok()
 }
 
 pub async fn probe_reachability(cap: NetworkCapabilities) -> NetworkCapabilities {

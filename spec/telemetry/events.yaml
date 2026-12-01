@@ -63,11 +63,14 @@ events:
   session.ended:                  { kind: event, level: INFO,  attrs: [reason, attempts, duration_ms], owner: any }
   source.connect:                 { kind: span,  level: INFO,  attrs: [target.fqhn], persist_start: true, owner: source }
   source.connect.attempt:         { kind: span,  level: INFO,  attrs: [retry.attempt], persist_start: true, owner: source }
+  source.chat:                    { kind: span,  level: INFO,  attrs: [], owner: source, note: "one chat request to a Target service; optional ttft_ms (first token, or whole reply when not streaming) and model.load_ms (Ollama load_duration)" }
+  source.model.warm:              { kind: span,  level: INFO,  attrs: [], owner: source, note: "background load of the active Ollama model on explicit activate, so the first prompt skips the load" }
   source.reconnect.attempt:       { kind: span,  level: INFO,  attrs: [retry.attempt], persist_start: true, owner: source }
   signaling.session_request:      { kind: span,  level: INFO,  attrs: [], owner: source }
   target.session.accept:          { kind: span,  level: INFO,  attrs: [], persist_start: true, owner: target }
   connection.attempt.started:     { kind: event, level: INFO,  attrs: [transport, retry.attempt], owner: any }
   connection.established:         { kind: event, level: INFO,  attrs: [transport.selected, setup_ms], owner: any }
+  connection.phase.completed:     { kind: event, level: INFO,  attrs: [phase, duration_ms], owner: any, note: "ms since connect start when a connect phase ends; a few per connect (Source Rust: discovery, local_offer, presence_session, pending, answer, catalog; Source Dart: auth_token, identity, connected, catalog_listed, service_activated; Target: answer_sent, datachannel_open)" }
   connection.attempt.failed:      { kind: event, level: WARN,  attrs: [phase, elapsed_ms], owner: any }
   connection.lost:                { kind: event, level: WARN,  attrs: [reason, connection.age_ms], owner: any }
   connection.closed:              { kind: event, level: INFO,  attrs: [reason, connection.age_ms], owner: any }

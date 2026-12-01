@@ -135,7 +135,7 @@ impl Connector for ServiceGatewayConnector {
             GatewayServiceType::Tcp => {
                 let addr = self.tcp_addr()?;
                 debug!(event = "target.gateway_tcp_connect", service = %self.cfg.name, addr = %addr);
-                TcpStream::connect(&addr).await.map_err(|e| {
+                TcpStream::connect(&addr).await.map(nodelay).map_err(|e| {
                     IdrError::new(
                         IdrErrorKind::ConnectionRefused,
                         format!("service {}: {e}", self.cfg.name),
@@ -168,7 +168,7 @@ impl ServiceGatewayConnector {
         tokio::spawn(async move {
             match listener.accept().await {
                 Ok((peer, _)) => {
-                    if let Err(e) = http_proxy_connection(peer, cfg, http, inject).await {
+                    if let Err(e) = http_proxy_connection(nodelay(peer), cfg, http, inject).await {
                         warn!(event = "target.gateway_http_proxy_failed", error.message = %e);
                     }
                 }
@@ -177,13 +177,21 @@ impl ServiceGatewayConnector {
         });
 
         debug!(event = "target.gateway_http_loopback_proxy", service = %self.cfg.name, addr = %addr);
-        TcpStream::connect(addr).await.map_err(|e| {
+        TcpStream::connect(addr).await.map(nodelay).map_err(|e| {
             IdrError::new(
                 IdrErrorKind::ConnectionRefused,
                 format!("service {} connect: {e}", self.cfg.name),
             )
         })
     }
+}
+
+/// Relayed request/response traffic is small and interactive: without NODELAY,
+/// Nagle holds a second small write (e.g. the body after the response head) until
+/// the first is ACKed, and Windows delays that ACK ~200 ms, on every request.
+fn nodelay(stream: TcpStream) -> TcpStream {
+    let _ = stream.set_nodelay(true);
+    stream
 }
 
 async fn http_proxy_connection(

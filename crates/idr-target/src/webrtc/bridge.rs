@@ -47,9 +47,11 @@ async fn connect_upstream(
     match kind {
         StreamKind::TlsPassthrough => TcpStream::connect(nginx.tls_upstream)
             .await
+            .map(nodelay)
             .map_err(Into::into),
         StreamKind::HttpPassthrough => TcpStream::connect(nginx.http_upstream)
             .await
+            .map(nodelay)
             .map_err(Into::into),
         StreamKind::TcpConnect => {
             let host = meta
@@ -70,9 +72,18 @@ async fn connect_upstream(
             {
                 anyhow::bail!("TcpConnect host not allowed");
             }
-            TcpStream::connect((host, port)).await.map_err(Into::into)
+            TcpStream::connect((host, port))
+                .await
+                .map(nodelay)
+                .map_err(Into::into)
         }
     }
+}
+
+/// Interactive relay traffic: see `adapters::gateway::nodelay` (Nagle + delayed ACK).
+fn nodelay(stream: TcpStream) -> TcpStream {
+    let _ = stream.set_nodelay(true);
+    stream
 }
 
 fn is_private_host(host: &str) -> bool {

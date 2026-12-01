@@ -356,6 +356,8 @@ async fn runtime_factory(
         discovery_url: cfg.presence.discovery_url.clone(),
         discovery_key_b64: cfg.presence.discovery_key.clone(),
         timeout: Duration::from_secs(cfg.presence.connect_timeout_seconds),
+        // Long-lived daemon: its in-memory copy already spans connects.
+        cache_path: None,
     })?;
     let servers = discovery
         .fetch()

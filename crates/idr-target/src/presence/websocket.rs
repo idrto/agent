@@ -470,7 +470,7 @@ impl PresenceWebSocketClient {
                 return;
             }
         };
-        match outbox.send_json(&json).await {
+        match outbox.send_json_delivered(&json).await {
             Ok(()) => info!(event = "presence.sent_unregister_target", fqhn = %self.fqhn),
             Err(e) => {
                 debug!(event = "presence.skip_unregister_target_presence_not_writable", error.message = %e)

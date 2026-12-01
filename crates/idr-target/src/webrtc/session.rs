@@ -44,9 +44,20 @@ pub struct SessionRuntime {
     pub transfers: Option<Arc<TransferEndpoint>>,
 }
 
+/// Milliseconds since the responder started when a connect phase ends (two per session).
+fn phase_completed(connection_id: Uuid, phase: &'static str, started: std::time::Instant) {
+    tracing::info!(
+        event = "connection.phase.completed",
+        connection_id = %connection_id,
+        phase,
+        duration_ms = started.elapsed().as_millis() as u64,
+    );
+}
+
 pub async fn run_responder_session(rt: SessionRuntime) -> anyhow::Result<()> {
     let rt = Arc::new(rt);
     let session_id = rt.offer.connection_id;
+    let started = std::time::Instant::now();
     tracing::info!(event = "webrtc.webrtc_responder_starting", session_id = %session_id, sdp_len = rt.offer.sdp.sdp.len(), ice_servers = rt.ice_servers.len());
     let (inbox, mut ice_rx) = PeerIceInbox::channel(64);
     rt.sessions.register_ice_inbox(session_id, inbox);
@@ -148,6 +159,7 @@ pub async fn run_responder_session(rt: SessionRuntime) -> anyhow::Result<()> {
                         )?;
                         let json = serde_json::to_string(&answer)?;
                         rt.outbox.send_json(&json).await?;
+                        phase_completed(session_id, "answer_sent", started);
                     }
                     PeerEvent::LocalCandidate(c) => {
                         let msg = WebRtcIceCandidate {
@@ -172,6 +184,7 @@ pub async fn run_responder_session(rt: SessionRuntime) -> anyhow::Result<()> {
                     }
                     PeerEvent::DataChannelOpen => {
                         dc_open = true;
+                        phase_completed(session_id, "datachannel_open", started);
                         if let Some(ep) = &rt.transfers {
                             let fp = idr_protocol::peer_bind::sdp_fingerprint;
                             let ctx = idr_protocol::peer_bind::BindContext {

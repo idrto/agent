@@ -174,7 +174,28 @@ impl SourceRuntime {
     ///
     /// Uses `{host}--{entity}.idr.to` on the wire (`.idr.to` appended if missing).
     /// DEF-encode is applied only inside Presence placement (index selection).
+    /// Connects through the Target's Presence nodes. A Target re-registers on
+    /// each node in turn (entitlement refresh), so a node can briefly answer
+    /// "not registered" while the other still has it: retry once there.
     pub async fn connect(&mut self, target_fqhn: &str) -> Result<SourceSession> {
+        let started = crate::time::Instant::now();
+        match self.connect_once(target_fqhn).await {
+            Err(e) if target_unreachable_via_presence(&e) => {
+                tracing::warn!(
+                    event = "connection.attempt.failed",
+                    phase = "presence_route",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error.type = "target_unreachable_via_presence",
+                    error.message = %e,
+                );
+                self.signaling.prefer_next_presence();
+                self.connect_once(target_fqhn).await
+            }
+            other => other,
+        }
+    }
+
+    async fn connect_once(&mut self, target_fqhn: &str) -> Result<SourceSession> {
         let started = crate::time::Instant::now();
         let target_fqhn = idr_protocol::fqhn::canonicalize(target_fqhn)
             .map_err(|e| IdrError::new(IdrErrorKind::InvalidArgument, e.to_string()))?;
@@ -273,6 +294,7 @@ impl SourceRuntime {
         }
 
         let session_id = Uuid::new_v4();
+        phase_completed(session_id, "local_offer", started);
         let offer_sdp = local_sdp.clone();
         let mut remote_sdp = String::new();
         let request = WebRtcSessionRequest {
@@ -293,6 +315,7 @@ impl SourceRuntime {
         };
 
         let mut channel = self.signaling.begin_session(request).await?;
+        phase_completed(session_id, "presence_session", started);
 
         // Flush local ICE that arrived before the signaling channel existed.
         for (candidate, mid) in buffered_ice {
@@ -333,6 +356,7 @@ impl SourceRuntime {
                 msg = channel.next_message() => {
                     match msg? {
                         SignalingMessage::Pending(pending) => {
+                            phase_completed(session_id, "pending", started);
                             let ice_json = pending
                                 .ice
                                 .as_ref()
@@ -373,6 +397,7 @@ impl SourceRuntime {
                             remote_sdp = ans.sdp.sdp.clone();
                             peer.set_remote_description("answer", &ans.sdp.sdp).await?;
                             answer_applied = true;
+                            phase_completed(session_id, "answer", started);
                             for (candidate, mid) in remote_ice_before_answer.drain(..) {
                                 peer.add_remote_candidate(&candidate, &mid)?;
                             }
@@ -514,8 +539,27 @@ impl SourceRuntime {
         if let Err(e) = session.refresh_named_services().await {
             tracing::warn!(event = "session.catalog_unavailable", connection_id = %session_id, error.type = "catalog_unavailable", error.message = %e);
         }
+        phase_completed(session_id, "catalog", started);
         Ok(session)
     }
+}
+
+/// Presence answered that it cannot reach the Target from this node (codes from
+/// its `presence_error`), before any answer: another node may still reach it.
+fn target_unreachable_via_presence(e: &IdrError) -> bool {
+    e.kind() == IdrErrorKind::SignalingFailed
+        && (e.message.starts_with("target_not_registered") || e.message.starts_with("session_failed"))
+}
+
+/// One INFO per connect phase (a handful per connect): milliseconds since the
+/// connect started, so a slow connect shows which step took the time.
+fn phase_completed(connection_id: Uuid, phase: &'static str, started: crate::time::Instant) {
+    tracing::info!(
+        event = "connection.phase.completed",
+        connection_id = %connection_id,
+        phase,
+        duration_ms = started.elapsed().as_millis() as u64,
+    );
 }
 
 /// Owns the transport for the life of the session: routes inbound frames through

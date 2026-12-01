@@ -45,6 +45,11 @@ pub trait WebRtcSignalingClient: Send {
         &mut self,
         request: WebRtcSessionRequest,
     ) -> Result<Box<dyn EphemeralSignaling>>;
+
+    /// The Presence node just used could not reach the Target (it was not
+    /// registered there, e.g. mid re-registration): dial the next node first on
+    /// the following [`Self::begin_session`]. No-op for single-node clients.
+    fn prefer_next_presence(&mut self) {}
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -54,6 +59,11 @@ pub trait WebRtcSignalingClient {
         &mut self,
         request: WebRtcSessionRequest,
     ) -> Result<Box<dyn EphemeralSignaling>>;
+
+    /// The Presence node just used could not reach the Target (it was not
+    /// registered there, e.g. mid re-registration): dial the next node first on
+    /// the following [`Self::begin_session`]. No-op for single-node clients.
+    fn prefer_next_presence(&mut self) {}
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]

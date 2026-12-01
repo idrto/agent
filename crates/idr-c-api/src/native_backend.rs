@@ -24,11 +24,18 @@ pub async fn native_factory(
     cfg: NativeBackendConfig,
 ) -> idr_core::Result<idr_source::agent::RuntimeFactory> {
     let mut discovery = DiscoveryClient::new(DiscoveryConfig {
+        cache_path: idr_signaling::discovery::default_cache_path(&cfg.discovery_url),
         discovery_url: cfg.discovery_url,
         discovery_key_b64: cfg.discovery_key_b64,
         timeout: Duration::from_secs(15),
     })?;
+    let started = std::time::Instant::now();
     let doc = discovery.fetch().await?;
+    tracing::info!(
+        event = "connection.phase.completed",
+        phase = "discovery",
+        duration_ms = started.elapsed().as_millis() as u64,
+    );
     if doc.presence_servers.is_empty() {
         return Err(idr_core::IdrError::new(
             idr_core::IdrErrorKind::SignalingFailed,

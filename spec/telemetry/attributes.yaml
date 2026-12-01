@@ -20,6 +20,8 @@ attributes:
   bytes:                      { type: int,    class: public }
   duration_ms:                { type: float,  class: public }
   elapsed_ms:                 { type: float,  class: public }
+  ttft_ms:                    { type: float,  class: public }
+  model.load_ms:              { type: float,  class: public }
   setup_ms:                   { type: float,  class: public }
   wait_ms:                    { type: float,  class: public }
   uptime_ms:                  { type: int,    class: public }

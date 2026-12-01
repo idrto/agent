@@ -16,7 +16,7 @@ use idr_protocol::webrtc_signaling::{
     WebRtcAnswer, WebRtcIceCandidate, WebRtcSessionRequest, WebRtcSessionResultCode,
 };
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::ephemeral::{
@@ -44,7 +44,9 @@ impl Default for PepClientConfig {
         Self {
             prefer_quic: true,
             connect_timeout: Duration::from_secs(10),
-            transport_fallback_delay: Duration::from_millis(150),
+            // Head start for the preferred transport before the next one races it.
+            // A healthy QUIC connect takes ~2 RTT, so this rarely opens a second one.
+            transport_fallback_delay: Duration::from_millis(1000),
             insecure_dev: false,
             bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             network: PresenceNetworkCaps::all(),
@@ -58,6 +60,8 @@ pub struct PepClient {
     cfg: PepClientConfig,
     identity: Option<DeviceIdentity>,
     mtls: Option<MtlsClientMaterial>,
+    /// Dial-order rotation from [`WebRtcSignalingClient::prefer_next_presence`].
+    rotate: usize,
 }
 
 impl PepClient {
@@ -67,6 +71,7 @@ impl PepClient {
             cfg,
             identity: None,
             mtls: None,
+            rotate: 0,
         }
     }
 
@@ -87,38 +92,35 @@ impl PepClient {
         self.connect_session_ordered(0..self.servers.len()).await
     }
 
+    /// Dial the Target's Presence nodes in placement order as a staggered race:
+    /// the Target registers on primary and secondary, so either can carry the
+    /// session, and a lossy path to one node no longer stalls the connect.
     async fn connect_session_ordered(
         &self,
         order: impl IntoIterator<Item = usize>,
     ) -> Result<PepSession> {
-        let mut last_err = None;
-        for idx in order {
-            let Some(server) = self.servers.get(idx) else {
-                continue;
-            };
-            match self.connect_server(server).await {
-                Ok(session) => {
-                    if let Some(id) = &self.identity {
-                        let frame = encode_credential_frame(&id.credential).map_err(|e| {
-                            IdrError::new(IdrErrorKind::ProtocolError, e.to_string())
-                        })?;
-                        session.send_bytes(&frame).await?;
-                        debug!(event = "presence.credential_presented", device.ski = %id.ski);
-                    }
-                    return Ok(session);
-                }
-                Err(e) => {
-                    warn!(event = "presence.connect_failed", presence.id = %server.presence_id, error.type = "presence_connect_failed", error.message = %e);
-                    last_err = Some(e);
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            IdrError::new(
+        let servers: std::collections::VecDeque<&PresenceServer> =
+            order.into_iter().filter_map(|i| self.servers.get(i)).collect();
+        if servers.is_empty() {
+            return Err(IdrError::new(
                 IdrErrorKind::SignalingFailed,
                 "no Presence servers configured",
-            )
-        }))
+            ));
+        }
+        let session = race_staggered(servers, self.cfg.transport_fallback_delay, |server| async move {
+            self.connect_server(server).await.map_err(|e| {
+                warn!(event = "presence.connect_failed", presence.id = %server.presence_id, error.type = "presence_connect_failed", error.message = %e);
+                e
+            })
+        })
+        .await?;
+        if let Some(id) = &self.identity {
+            let frame = encode_credential_frame(&id.credential)
+                .map_err(|e| IdrError::new(IdrErrorKind::ProtocolError, e.to_string()))?;
+            session.send_bytes(&frame).await?;
+            debug!(event = "presence.credential_presented", device.ski = %id.ski);
+        }
+        Ok(session)
     }
 
     /// Dial order: dual-mod primary/secondary for `target_fqhn`, then any remaining nodes.
@@ -144,6 +146,7 @@ impl PepClient {
         if ordered.is_empty() {
             ordered.extend(0..n);
         }
+        ordered.rotate_left(self.rotate % n);
         ordered
     }
 
@@ -157,36 +160,53 @@ impl PepClient {
         }
 
         let quic = PepQuicEndpoint::new(self.cfg.bind, self.cfg.insecure_dev, self.mtls.as_ref())?;
-        let mut last_err = None;
-        for (i, choice) in attempts.into_iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(self.cfg.transport_fallback_delay).await;
+        // A QUIC address of the other family can never work from this socket
+        // ("invalid remote address"); trying it only delayed the usable one.
+        let bind_v6 = self.cfg.bind.is_ipv6();
+        let pending = attempts
+            .into_iter()
+            .filter(|c| !matches!(c, PresenceTransportChoice::Quic(a) if a.is_ipv6() != bind_v6))
+            .collect::<std::collections::VecDeque<_>>();
+
+        race_staggered(pending, self.cfg.transport_fallback_delay, |choice| {
+            self.attempt(&quic, server, choice)
+        })
+        .await
+    }
+
+    async fn attempt(
+        &self,
+        quic: &PepQuicEndpoint,
+        server: &PresenceServer,
+        choice: PresenceTransportChoice,
+    ) -> Result<PepSession> {
+        let label = transport_label(choice);
+        debug!(event = "presence.connect_attempt", network.transport = label, presence.id = %server.presence_id);
+        let started = std::time::Instant::now();
+        let result = match choice {
+            PresenceTransportChoice::Quic(addr) => self.connect_quic(quic, server, addr).await,
+            PresenceTransportChoice::Wss => {
+                connect_wss(
+                    server,
+                    self.cfg.connect_timeout,
+                    self.mtls.as_ref(),
+                    self.cfg.insecure_dev,
+                )
+                .await
             }
-            let label = transport_label(choice);
-            debug!(event = "presence.connect_attempt", network.transport = label, presence.id = %server.presence_id);
-            let result = match choice {
-                PresenceTransportChoice::Quic(addr) => self.connect_quic(&quic, server, addr).await,
-                PresenceTransportChoice::Wss => {
-                    connect_wss(
-                        server,
-                        self.cfg.connect_timeout,
-                        self.mtls.as_ref(),
-                        self.cfg.insecure_dev,
-                    )
-                    .await
-                }
-            };
-            match result {
-                Ok(s) => return Ok(s),
-                Err(e) => {
-                    warn!(event = "signaling.transport.disconnected", network.transport = label, reason = "transport_failed", error.type = "presence_transport_failed", error.message = %e);
-                    last_err = Some(e);
-                }
+        };
+        match &result {
+            Ok(_) => info!(
+                event = "signaling.transport.connected",
+                network.transport = label,
+                server.address = %server.server_name,
+                duration_ms = started.elapsed().as_millis() as u64,
+            ),
+            Err(e) => {
+                warn!(event = "signaling.transport.disconnected", network.transport = label, reason = "transport_failed", error.type = "presence_transport_failed", error.message = %e)
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            IdrError::new(IdrErrorKind::SignalingFailed, "all PEP transports failed")
-        }))
+        result
     }
 
     async fn connect_quic(
@@ -223,6 +243,10 @@ impl WebRtcSignalingClient for PepClient {
             session,
             session_id: request.connection_id,
         }))
+    }
+
+    fn prefer_next_presence(&mut self) {
+        self.rotate += 1;
     }
 }
 
@@ -314,5 +338,141 @@ fn parse_signaling_message(raw: &str, session_id: Uuid) -> Result<SignalingMessa
         other => Ok(SignalingMessage::Error {
             message: format!("unhandled presence message_type: {other}"),
         }),
+    }
+}
+
+/// Staggered race (Happy Eyeballs): start the first attempt; if it has not finished
+/// after `head_start`, start the next one alongside it (a lost QUIC handshake
+/// retries for many seconds). A failure starts the next attempt at once. The first
+/// success wins and the slower attempts are dropped; all failing returns the last error.
+async fn race_staggered<C, S, F, Fut>(
+    mut pending: std::collections::VecDeque<C>,
+    head_start: Duration,
+    mut start: F,
+) -> Result<S>
+where
+    F: FnMut(C) -> Fut,
+    Fut: std::future::Future<Output = Result<S>>,
+{
+    use futures::StreamExt;
+    let mut running = futures::stream::FuturesUnordered::new();
+    let mut last_err = None;
+    loop {
+        if running.is_empty() {
+            let Some(next) = pending.pop_front() else {
+                break;
+            };
+            running.push(start(next));
+        }
+        tokio::select! {
+            done = running.next() => match done {
+                Some(Ok(s)) => return Ok(s),
+                Some(Err(e)) => {
+                    last_err = Some(e);
+                    if let Some(next) = pending.pop_front() {
+                        running.push(start(next));
+                    }
+                }
+                None => {}
+            },
+            _ = tokio::time::sleep(head_start), if !pending.is_empty() => {
+                if let Some(next) = pending.pop_front() {
+                    running.push(start(next));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        IdrError::new(IdrErrorKind::SignalingFailed, "all PEP transports failed")
+    }))
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    fn err() -> IdrError {
+        IdrError::new(IdrErrorKind::SignalingFailed, "fail")
+    }
+
+    #[tokio::test]
+    async fn stalled_first_attempt_is_overtaken_after_head_start() {
+        let t = Instant::now();
+        let won = race_staggered(
+            VecDeque::from([1u32, 2]),
+            Duration::from_millis(50),
+            |i| async move {
+                if i == 1 {
+                    tokio::time::sleep(Duration::from_secs(10)).await; // a lost QUIC handshake
+                }
+                Ok(i)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(won, 2);
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "waited {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_starts_the_next_attempt_without_waiting() {
+        let t = Instant::now();
+        let won = race_staggered(
+            VecDeque::from([1u32, 2]),
+            Duration::from_secs(10),
+            |i| async move {
+                if i == 1 {
+                    Err(err())
+                } else {
+                    Ok(i)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(won, 2);
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "waited {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn prefer_next_presence_dials_the_other_node_first() {
+        let server = |id: &str| PresenceServer {
+            presence_id: id.into(),
+            wss_url: format!("wss://{id}.example/ws"),
+            ipv4: Some("192.0.2.1".into()),
+            ipv6: None,
+            server_name: format!("{id}.example"),
+            region: "eu".into(),
+            public_key: String::new(),
+            quic_port: Some(4433),
+            transports: vec!["quic".into()],
+        };
+        let mut c = PepClient::new(vec![server("a"), server("b")], PepClientConfig::default());
+        let first = c.dial_order_for_fqhn("laptop.example.idr.to");
+        c.prefer_next_presence();
+        let second = c.dial_order_for_fqhn("laptop.example.idr.to");
+        assert_eq!(first.len(), 2);
+        assert_eq!(second, vec![first[1], first[0]]);
+    }
+
+    #[tokio::test]
+    async fn all_failing_returns_an_error() {
+        let r = race_staggered(
+            VecDeque::from([1u32, 2, 3]),
+            Duration::from_millis(10),
+            |_| async { Err::<u32, _>(err()) },
+        )
+        .await;
+        assert!(r.is_err());
     }
 }
