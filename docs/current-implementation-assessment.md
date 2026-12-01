@@ -66,7 +66,7 @@ target-quic/
 | Crypto | ed25519-dalek, sha2, rcgen |
 | Storage | rusqlite (bundled) + WAL |
 | ACME | instant-acme |
-| WebRTC | optional `datachannel` from `github.com/idrto/datachannel-rs` @ `519a790` (`--features webrtc`, vendored) |
+| WebRTC | optional `datachannel` from `github.com/idrto/datachannel-rs` on `master`, locked at `75c7ab6` (native libdatachannel `1df4592`) (`--features webrtc`, vendored) |
 | Metrics | prometheus |
 | Build | Cargo single package; release: thin LTO, `codegen-units = 1` |
 | CI | GitHub Actions: fmt, clippy `--all-features`, test, doc, release, cargo-deny |

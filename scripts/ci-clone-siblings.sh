@@ -3,7 +3,7 @@
 # Usage: bash scripts/ci-clone-siblings.sh [agent-root]
 #
 # Branch pins (CI must match these; `git clone --depth 1` otherwise uses default/main):
-#   datachannel-rs  fix/raw-sdp-forward
+#   datachannel-rs  master
 #   dp-sdk          main
 set -euo pipefail
 
@@ -56,7 +56,7 @@ clone_repo() {
 }
 
 clone_repo https://github.com/idrto/dns-encoded-format.git "${PARENT}/dns-encoded-format"
-clone_repo https://github.com/idrto/datachannel-rs.git "${PARENT}/datachannel-rs" "fix/raw-sdp-forward"
+clone_repo https://github.com/idrto/datachannel-rs.git "${PARENT}/datachannel-rs" "master"
 clone_repo https://github.com/2keyapp/dp-sdk.git "${PARENT}/dp-sdk" "main"
 
 if [[ ! -f "${PARENT}/datachannel-rs/datachannel-sys/libdatachannel/CMakeLists.txt" ]]; then
