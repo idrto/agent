@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stage desktop Source + Target artifacts.
 # Usage: bash scripts/ci-stage-desktop.sh <platform-name>
-#   platform-name examples: linux-x64, windows-x64, macos-arm64
+#   platform-name examples: linux-x64, windows-x64, windows-arm64, macos-arm64
 set -euo pipefail
 
 NAME="${1:?platform name required}"
@@ -52,7 +52,7 @@ ls "${SRC}"/*idr_dp* >/dev/null 2>&1 || { echo "idr_dp not built (cargo build -p
 if [[ -f "${REL}/target-agent.exe" ]]; then
   ossl_bin="$(cygpath -u "${OPENSSL_DIR:?OPENSSL_DIR not set}")/bin"
   need=$(cat "${REL}/target-agent.exe" "${REL}/source-agent.exe" "${REL}/idr_c_api.dll" \
-    | grep -aoE 'lib(ssl|crypto)-[0-9]+-x64\.dll' | sort -u)
+    | grep -aoE 'lib(ssl|crypto)-[0-9]+-(x64|arm64)\.dll' | sort -u)
   for f in ${need}; do
     cp -v "${ossl_bin}/${f}" "${SRC}/"
     cp -v "${ossl_bin}/${f}" "${TGT}/"

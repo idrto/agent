@@ -1,6 +1,6 @@
 # Build agent artifacts on every push to `e2e`.
 #
-# Target (desktop only): Linux, Windows, macOS  →  target-agent (+ webrtc)
+# Target (desktop only): Linux, Windows (x64 + ARM64), macOS  →  target-agent (+ webrtc)
 # Source (all platforms):
 #   Desktop (Linux / Windows / macOS)  →  source-agent + libidr_c_api
 #   Android                            →  libidr_c_api.so (arm64-v8a, armeabi-v7a, x86_64)
@@ -44,6 +44,8 @@ jobs:
             name: linux-x64
           - os: windows-latest
             name: windows-x64
+          - os: windows-11-arm
+            name: windows-arm64
           - os: macos-latest
             name: macos-arm64
     steps:
@@ -79,8 +81,8 @@ jobs:
             echo "CARGO_BUILD_RUSTFLAGS=-Lnative=${OPENSSL_PREFIX}/lib"
           } >> "${GITHUB_ENV}"
 
-      - name: Install native deps (Windows)
-        if: runner.os == 'Windows'
+      - name: Install native deps (Windows x64)
+        if: runner.os == 'Windows' && runner.arch == 'X64'
         shell: pwsh
         run: |
           choco install openssl --no-progress
@@ -88,6 +90,32 @@ jobs:
           if (-not (Test-Path $root)) { $root = "C:\Program Files\OpenSSL" }
           Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_ROOT_DIR=$root"
           Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_DIR=$root"
+
+      # ARM64: the choco package is x64 only, so take Shining Light's ARM64 build of
+      # OpenSSL 3 (same vendor and layout as x64: lib\VC\arm64\MD, bin\lib*-3-arm64.dll;
+      # datachannel-sys looks for it). ring and aws-lc-sys need clang for this target.
+      - name: Install native deps (Windows ARM64)
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = (Invoke-RestMethod https://slproweb.com/download/win32_openssl_hashes.json).files
+          $name = $files.PSObject.Properties.Name | Where-Object { $_ -match '^Win64ARMOpenSSL-3_[0-9_]+\.exe$' } |
+            Sort-Object { [version](($_ -replace '^Win64ARMOpenSSL-|\.exe$', '') -replace '_', '.') } | Select-Object -Last 1
+          if (-not $name) { throw 'no Win64ARMOpenSSL-3 installer listed' }
+          $f = $files.$name
+          Invoke-WebRequest $f.url -OutFile "$env:RUNNER_TEMP\$name"
+          if ((Get-FileHash "$env:RUNNER_TEMP\$name" -Algorithm SHA256).Hash -ne $f.sha256) { throw "sha256 mismatch for $name" }
+          Start-Process "$env:RUNNER_TEMP\$name" -ArgumentList '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          $root = "C:\Program Files\OpenSSL-Win64-ARM"
+          if (-not (Test-Path "$root\lib\VC\arm64\MD\libssl.lib")) { throw "OpenSSL ARM64 not found in $root" }
+          Write-Host "installed $name"
+          Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_ROOT_DIR=$root"
+          Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_DIR=$root"
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path 'C:\Program Files\LLVM\bin\clang.exe')) { choco install llvm -y --no-progress }
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -325,10 +353,11 @@ jobs:
             echo "### Target (desktop only, full zip)"
             echo "- \`target/linux-x64/target-agent\`"
             echo "- \`target/windows-x64/target-agent.exe\`"
+            echo "- \`target/windows-arm64/target-agent.exe\`"
             echo "- \`target/macos-arm64/target-agent\`"
             echo
             echo "### Source (all platforms)"
-            echo "- desktop: \`source/{linux-x64,windows-x64,macos-arm64}/\` (\`source-agent\` + \`libidr_c_api\`)"
+            echo "- desktop: \`source/{linux-x64,windows-x64,windows-arm64,macos-arm64}/\` (\`source-agent\` + \`libidr_c_api\`)"
             echo "- desktop also: \`idr_dp\` (certificates FFI) in source/ and target/; on Windows the OpenSSL DLLs + VC++ runtime"
             echo "- android: \`source/android/{arm64-v8a,armeabi-v7a,x86_64}/libidr_c_api.so\`"
             echo "- ios: \`source/ios/{aarch64-apple-ios,aarch64-apple-ios-sim}/libidr_c_api.a\`"
