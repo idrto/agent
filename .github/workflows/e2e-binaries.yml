@@ -81,10 +81,12 @@ jobs:
             echo "CARGO_BUILD_RUSTFLAGS=-Lnative=${OPENSSL_PREFIX}/lib"
           } >> "${GITHUB_ENV}"
 
-      # OpenSSL 3 from Shining Light, the same vendor choco used, but pinned to major 3
-      # (choco moved to 4.x, which renames the DLLs) and retried (slproweb downloads
-      # sometimes break mid-transfer). Layout lib\VC\<arch>\MD, bin\lib*-3-<arch>.dll,
-      # which datachannel-sys and ci-stage-desktop.sh expect.
+      # OpenSSL 3 built by vcpkg (preinstalled on the Windows runners; cloned if
+      # missing). slproweb.com, where choco and Shining Light installers come from,
+      # served ~30 KB/s (2.5 h per job) or broke mid-download. vcpkg's layout is
+      # include\, lib\libssl.lib, bin\libssl-3-<arch>.dll: datachannel-sys takes the
+      # root from OPENSSL_ROOT_DIR (cmake finds lib\), rustc gets -L for lib\, and
+      # ci-stage-desktop.sh copies the DLLs from bin\.
       # ARM64 also needs clang for ring / aws-lc-sys.
       - name: Install native deps (Windows)
         if: runner.os == 'Windows'
@@ -92,28 +94,22 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $arm = $env:RUNNER_ARCH -eq 'ARM64'
-          $prefix = if ($arm) { 'Win64ARMOpenSSL' } else { 'Win64OpenSSL' }
-          $root = if ($arm) { 'C:\Program Files\OpenSSL-Win64-ARM' } else { 'C:\Program Files\OpenSSL-Win64' }
-          $vc = if ($arm) { 'arm64' } else { 'x64' }
-          function Retry([scriptblock]$b) {
-            for ($i = 1; ; $i++) { try { return & $b } catch { if ($i -ge 4) { throw }; Write-Host "retry $i`: $_"; Start-Sleep -Seconds (10 * $i) } }
+          $triplet = if ($arm) { 'arm64-windows' } else { 'x64-windows' }
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $vcpkg -or -not (Test-Path "$vcpkg/vcpkg.exe")) {
+            $vcpkg = "$env:RUNNER_TEMP/vcpkg"
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git $vcpkg
+            & "$vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+            if ($LASTEXITCODE) { throw "vcpkg bootstrap failed" }
           }
-          $files = (Retry { Invoke-RestMethod https://slproweb.com/download/win32_openssl_hashes.json }).files
-          $name = $files.PSObject.Properties.Name | Where-Object { $_ -match "^$prefix-3_[0-9_]+\.exe$" } |
-            Sort-Object { [version](($_ -replace "^$prefix-|\.exe$", '') -replace '_', '.') } | Select-Object -Last 1
-          if (-not $name) { throw "no $prefix-3 installer listed" }
-          $f = $files.$name; $exe = "$env:RUNNER_TEMP\$name"
-          # curl resumes (-C -) where a broken transfer stopped instead of starting over.
-          Retry {
-            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 5 -C - -o $exe $f.url
-            if ($LASTEXITCODE) { throw "curl exit $LASTEXITCODE" }
-            if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $f.sha256) { Remove-Item $exe; throw "sha256 mismatch for $name" }
-          }
-          Start-Process $exe -ArgumentList '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
-          if (-not (Test-Path "$root\lib\VC\$vc\MD\libssl.lib")) { throw "OpenSSL not found in $root" }
-          Write-Host "installed $name"
+          & "$vcpkg/vcpkg.exe" install "openssl:$triplet" --disable-metrics
+          if ($LASTEXITCODE) { throw "vcpkg install openssl:$triplet failed" }
+          $root = (Resolve-Path "$vcpkg/installed/$triplet").Path
+          if (-not (Test-Path "$root/lib/libssl.lib")) { throw "libssl.lib not in $root/lib" }
+          Get-ChildItem "$root/bin" -Filter 'lib*.dll' | ForEach-Object { Write-Host "openssl dll: $($_.Name)" }
           Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_ROOT_DIR=$root"
           Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_DIR=$root"
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_BUILD_RUSTFLAGS=-Lnative=$root\lib"
           if ($arm -and -not (Get-Command clang -ErrorAction SilentlyContinue)) {
             if (-not (Test-Path 'C:\Program Files\LLVM\bin\clang.exe')) { choco install llvm -y --no-progress }
             Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
