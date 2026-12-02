@@ -122,6 +122,10 @@ jobs:
           GH_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
         run: bash scripts/ci-clone-siblings.sh
       - uses: dtolnay/rust-toolchain@stable
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      # Run on the runner, not the cargo-deny Docker action: the container only
+      # mounts the workspace, so the ../ sibling path deps are missing there.
+      - uses: taiki-e/install-action@v2
         with:
-          command: check
+          tool: cargo-deny
+      - name: cargo deny
+        run: cargo deny check
