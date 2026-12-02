@@ -36,6 +36,19 @@ typedef _In4Out1C = Int32 Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
 typedef _In4Out1D = int Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
     Pointer<Utf8>, Pointer<Pointer<Utf8>>);
 
+IdrDpCrypto? _shared;
+
+/// DNS-safe Target FQHN to show people
+/// (`laptop--me@x.com` → `laptop--me-40x-2ecom.idr.to`), computed in Rust.
+/// Returns [fqhn] unchanged if the native library can't load or refuses it.
+String dnsFqhn(String fqhn) {
+  try {
+    return (_shared ??= IdrDpCrypto.open()).dnsFqhn(fqhn);
+  } catch (_) {
+    return fqhn;
+  }
+}
+
 /// [IdrCrypto] over the `idr_dp_*` C ABI.
 class IdrDpCrypto implements IdrCrypto, IdrCaBackupNative {
   IdrDpCrypto.fromLibrary(DynamicLibrary lib)
@@ -121,6 +134,13 @@ class IdrDpCrypto implements IdrCrypto, IdrCaBackupNative {
     return Ed25519KeyMaterial.fromJson(
         Map<String, dynamic>.from(jsonDecode(json) as Map));
   }
+
+  late final _In1Out1D _dnsFqhn =
+      _lib.lookupFunction<_In1Out1C, _In1Out1D>('idr_dp_dns_fqhn');
+
+  /// DNS-safe Target FQHN from Rust `idr_protocol::fqhn::dns_fqhn`.
+  String dnsFqhn(String fqhn) =>
+      _withUtf8(fqhn, (p) => _call((out) => _dnsFqhn(p, out)));
 
   @override
   String ski(String publicB64url) =>

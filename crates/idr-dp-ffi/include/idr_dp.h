@@ -22,6 +22,8 @@ int idr_dp_sign(const char *private_pem, const unsigned char *msg, size_t msg_le
                 char **out_b64);
 int idr_dp_sign_json(const char *private_pem, const char *json, char **out_b64);
 int idr_dp_ski(const char *public_b64url, char **out_ski);
+/* DNS-safe Target FQHN: "laptop--me@x.com" -> "laptop--me-40x-2ecom.idr.to". */
+int idr_dp_dns_fqhn(const char *fqhn, char **out);
 /* Self-signed CA cert PEM from CA private JWK JSON + CN (= CA SKI by convention). */
 int idr_dp_ca_cert_pem_from_jwk(const char *ca_private_jwk_json, const char *common_name,
                                 char **out_pem);

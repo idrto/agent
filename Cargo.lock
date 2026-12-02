@@ -1513,6 +1513,7 @@ name = "idr-dp-ffi"
 version = "0.1.0"
 dependencies = [
  "idr-dp",
+ "idr-protocol",
  "idr-telemetry",
 ]
 

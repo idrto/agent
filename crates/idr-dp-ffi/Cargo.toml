@@ -18,3 +18,4 @@ doctest = false
 [dependencies]
 idr-telemetry = { workspace = true, features = ["subscriber"] }
 idr-dp = { workspace = true }
+idr-protocol = { workspace = true }

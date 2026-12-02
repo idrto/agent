@@ -257,6 +257,29 @@ pub unsafe extern "C" fn idr_dp_ski(
     })
 }
 
+/// DNS-safe Target FQHN (`laptop--me@x.com` → `laptop--me-40x-2ecom.idr.to`).
+#[no_mangle]
+pub unsafe extern "C" fn idr_dp_dns_fqhn(fqhn: *const c_char, out: *mut *mut c_char) -> c_int {
+    dp_guarded!("idr_dp_dns_fqhn", IDR_DP_ERR_PANIC, {
+        clear_error();
+        if fqhn.is_null() || out.is_null() {
+            set_error("null argument");
+            return -1;
+        }
+        let Ok(s) = CStr::from_ptr(fqhn).to_str() else {
+            set_error("fqhn not utf8");
+            return -2;
+        };
+        match idr_protocol::fqhn::dns_fqhn(s) {
+            Ok(v) => write_cstring(out, v),
+            Err(e) => {
+                set_error(e.to_string());
+                -3
+            }
+        }
+    })
+}
+
 /// Self-signed CA cert PEM from a CA private JWK (JSON) + common name (= CA SKI by convention).
 #[no_mangle]
 pub unsafe extern "C" fn idr_dp_ca_cert_pem_from_jwk(
