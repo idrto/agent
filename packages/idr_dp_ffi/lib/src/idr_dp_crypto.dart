@@ -49,6 +49,16 @@ String dnsFqhn(String fqhn) {
   }
 }
 
+/// Logical Target FQHN (`laptop--me-40x-2ecom.idr.to` → `laptop--me@x.com.idr.to`),
+/// computed in Rust. Returns null if the native library can't load or refuses it.
+String? canonicalFqhn(String fqhn) {
+  try {
+    return (_shared ??= IdrDpCrypto.open()).canonicalFqhn(fqhn);
+  } catch (_) {
+    return null;
+  }
+}
+
 /// [IdrCrypto] over the `idr_dp_*` C ABI.
 class IdrDpCrypto implements IdrCrypto, IdrCaBackupNative {
   IdrDpCrypto.fromLibrary(DynamicLibrary lib)
@@ -141,6 +151,13 @@ class IdrDpCrypto implements IdrCrypto, IdrCaBackupNative {
   /// DNS-safe Target FQHN from Rust `idr_protocol::fqhn::dns_fqhn`.
   String dnsFqhn(String fqhn) =>
       _withUtf8(fqhn, (p) => _call((out) => _dnsFqhn(p, out)));
+
+  late final _In1Out1D _canonicalFqhn =
+      _lib.lookupFunction<_In1Out1C, _In1Out1D>('idr_dp_canonical_fqhn');
+
+  /// Logical Target FQHN from Rust `idr_protocol::fqhn::canonicalize`.
+  String canonicalFqhn(String fqhn) =>
+      _withUtf8(fqhn, (p) => _call((out) => _canonicalFqhn(p, out)));
 
   @override
   String ski(String publicB64url) =>
