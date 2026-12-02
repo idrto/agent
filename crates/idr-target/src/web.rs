@@ -353,6 +353,24 @@ impl WebGateway {
                 headers.remove(header::AUTHORIZATION);
             }
         }
+        // Nor our cookies: the access key would let any local app open the
+        // other private services. Other cookies pass through.
+        let kept: Vec<String> = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .map(str::trim)
+            .filter(|c| {
+                let name = c.split('=').next().unwrap_or(c);
+                !c.is_empty() && name != KEY_PARAM && name != APP_COOKIE
+            })
+            .map(str::to_string)
+            .collect();
+        headers.remove(header::COOKIE);
+        if !kept.is_empty() {
+            headers.insert(header::COOKIE, HeaderValue::from_str(&kept.join("; "))?);
+        }
         for (k, v) in &route.inject {
             headers.insert(k.clone(), v.clone());
         }
@@ -638,8 +656,11 @@ mod tests {
                         .find_map(|l| l.strip_prefix("host: ").or(l.strip_prefix("Host: ")))
                         .unwrap_or("")
                         .to_string();
-                    let auth = req.to_ascii_lowercase().contains("authorization:");
-                    let body = format!("{host} {path} auth={auth}");
+                    // `auth=true`: an IDR credential reached the upstream (a leak).
+                    let lower = req.to_ascii_lowercase();
+                    let auth = lower.contains("authorization:") || lower.contains("idr_key");
+                    let kept = lower.contains("keep=1");
+                    let body = format!("{host} {path} auth={auth}{}", if kept { " x" } else { "" });
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -733,11 +754,12 @@ mod tests {
         assert!(cookie.contains("HttpOnly") && cookie.contains("Secure"));
         let (s, body, ..) = get(
             "/ollama/?a=1".into(),
-            vec![("cookie", format!("x=1; idr_key={key}"))],
+            vec![("cookie", format!("keep=1; idr_key={key}"))],
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(body, format!("{authority} /?a=1 auth=false"));
+        // Access key stripped before the upstream; other cookies (keep=1) kept.
+        assert_eq!(body, format!("{authority} /?a=1 auth=false x"));
 
         // Root asset asked by a page under /ollama goes to that app, unstripped
         // (private, so 401 without the key; the public "/" site would say 200).
