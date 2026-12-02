@@ -352,6 +352,21 @@ impl RelayConnectionManager {
         );
     }
 
+    /// Shutdown: tell every relay this Target is gone. Without the QUIC close
+    /// the relay keeps routing browsers into the dead connection until its idle
+    /// timeout (about 2 min), so a restarted agent looks offline that long.
+    pub async fn close_all(&self) {
+        let store = self.store.lock().await;
+        for relay_id in store.table.iter_active_relay_ids() {
+            if let Some(quic) = store
+                .lookup(relay_id)
+                .and_then(|(_, c)| c.entry.read().quic.clone())
+            {
+                quic.close(0u32.into(), b"shutdown");
+            }
+        }
+    }
+
     pub fn spawn_idle_worker(self: &Arc<Self>) {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {

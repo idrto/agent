@@ -228,6 +228,14 @@ pub struct GatewayServiceConfig {
     /// on the Target's custom domains and native name. Unset: not on the web.
     #[serde(default)]
     pub web_path: Option<String>,
+    /// With `web_path`: opening the path sends the browser to `/` and the app
+    /// runs at the domain root (for apps that can't live under a sub-path).
+    #[serde(default)]
+    pub web_root: bool,
+    /// Serve this service as a whole custom domain (`ollama.example.com`, one
+    /// of `[acme].domains`), every path. Takes precedence over `web_path`.
+    #[serde(default)]
+    pub web_host: Option<String>,
     /// Who may open `web_path` in a browser. Default: `private`.
     #[serde(default)]
     pub web_access: WebAccess,

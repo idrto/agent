@@ -19,6 +19,8 @@ fn gateway_registers_named_http_service() {
         credential_mode: GatewayCredentialMode::Target,
         require_upstream_tls: None,
         web_path: None,
+        web_root: false,
+        web_host: None,
         web_access: Default::default(),
         target_fqhn: Some("host.idr.to".into()),
     };
@@ -43,6 +45,8 @@ fn gateway_registers_tcp_service() {
         credential_mode: GatewayCredentialMode::Source,
         require_upstream_tls: Some(false),
         web_path: None,
+        web_root: false,
+        web_host: None,
         web_access: Default::default(),
         target_fqhn: Some("host.idr.to".into()),
     };
@@ -66,6 +70,8 @@ fn postgres_catalog_defaults_source_and_tls() {
         credential_mode: GatewayCredentialMode::Source,
         require_upstream_tls: None, // derive default → true for postgres
         web_path: None,
+        web_root: false,
+        web_host: None,
         web_access: Default::default(),
         target_fqhn: Some("host.idr.to".into()),
     };
@@ -93,6 +99,8 @@ fn postgres_explicit_tls_false_respected() {
         credential_mode: GatewayCredentialMode::Source,
         require_upstream_tls: Some(false),
         web_path: None,
+        web_root: false,
+        web_host: None,
         web_access: Default::default(),
         target_fqhn: None,
     };

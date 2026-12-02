@@ -767,6 +767,7 @@ async fn run_service(
     )
     .with_transfers(transfers.clone());
 
+    let relays_for_shutdown = relay_manager.clone();
     let mut tasks = vec![tokio::spawn(async move { primary_client.run().await })];
 
     if let Some(secondary_idx) = secondary_idx {
@@ -862,6 +863,9 @@ async fn run_service(
     while control.sessions.active_count() > 0 && tokio::time::Instant::now() < drain_deadline {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    relays_for_shutdown.close_all().await;
+    // ponytail: fixed 200 ms for the QUIC close to leave; Endpoint::wait_idle would be exact.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     writer.shutdown().await?;
     for task in tasks {
         // A Presence client blocked on a live socket must not hold the exit.

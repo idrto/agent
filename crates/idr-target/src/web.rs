@@ -2,8 +2,12 @@
 //!
 //! Custom domains arrive as opaque TLS (`TlsPassthrough`): the agent terminates
 //! TLS with the ACME certificate in `acme.cert_dir/<domain>/`. Native `*.idr.to`
-//! arrive as HTTP after Relay terminate (`HttpPassthrough`). Both then route by
-//! longest path prefix to the service upstream.
+//! arrive as HTTP after Relay terminate (`HttpPassthrough`). Both then route:
+//! a `web_host` service owns its whole domain; otherwise the longest
+//! `web_path` prefix wins (stripped), and root paths an app under a prefix
+//! asks for follow the Referer or the `idr_app` cookie (see `pick`).
+//! `web_root` services run at `/` after a redirect, for apps that can't live
+//! under a sub-path.
 //!
 //! `web_access = "private"` (default) needs the Target's `[web].access_key`:
 //! cookie `idr_key`, `Authorization: Bearer <key>`, or a one-time `?idr_key=`
@@ -48,6 +52,11 @@ struct WebRoute {
     authority: String,
     public: bool,
     inject: Vec<(HeaderName, HeaderValue)>,
+    /// `web_host`: this whole domain (lowercase), every path, never stripped.
+    host: Option<String>,
+    /// `web_root`: opening `prefix` moves the browser to `/`; the app then
+    /// owns the domain root in that browser (cookie).
+    root: bool,
 }
 
 pub struct WebGateway {
@@ -69,10 +78,10 @@ impl WebGateway {
     pub fn from_config(cfg: &Config) -> Option<Arc<Self>> {
         let mut routes = Vec::new();
         for s in &cfg.services {
-            let Some(path) = s.web_path.as_deref() else {
+            if s.web_path.is_none() && s.web_host.is_none() {
                 continue;
-            };
-            match web_route(s, path) {
+            }
+            match web_route(s) {
                 Ok(r) => routes.push(r),
                 Err(e) => {
                     warn!(event = "target.web_route_skipped", route = %s.name, error.message = %e)
@@ -127,7 +136,9 @@ impl WebGateway {
             .expect("aws-lc-rs supports the default TLS versions")
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // h2 first: one connection (one TLS handshake across Relay) carries
+        // every asset. Browsers open WebSockets on a separate http/1.1 one.
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Self {
             routes,
             access_key,
@@ -152,30 +163,83 @@ impl WebGateway {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        hyper::server::conn::http1::Builder::new()
-            .serve_connection(
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection_with_upgrades(
                 TokioIo::new(io),
                 service_fn(move |req| {
                     let gw = self.clone();
                     async move { Ok::<_, Infallible>(gw.handle(req).await) }
                 }),
             )
-            .with_upgrades()
             .await
-            .context("web HTTP connection")
+            .map_err(|e| anyhow::anyhow!("web HTTP connection: {e}"))
+    }
+
+    /// Route for a request. Returns `(route, strip_prefix)`.
+    ///
+    /// 1. `web_host` services own their whole domain.
+    /// 2. `/name/...` goes to that path's service, prefix stripped.
+    /// 3. Anything else: apps under a prefix still ask for root paths
+    ///    (`/_app/x.js`, `/api`), so it goes, unstripped, to the app of the page
+    ///    that asked (Referer); else to the app in the `idr_app` cookie (always
+    ///    for `web_root` apps, for sub-resources otherwise: a module importing
+    ///    a module has the script as Referer); else to the `/` service.
+    fn pick(&self, req: &Request<Incoming>, path: &str) -> Option<(&WebRoute, bool)> {
+        let host = request_host(req);
+        if let Some(r) = self
+            .routes
+            .iter()
+            .find(|r| r.host.is_some() && r.host == host)
+        {
+            return Some((r, false));
+        }
+        let on_path = || self.routes.iter().filter(|r| r.host.is_none());
+        let direct = on_path().find(|r| matches_prefix(&r.prefix, path));
+        if let Some(r) = direct.filter(|r| r.prefix != "/") {
+            return Some((r, true));
+        }
+        let prefixed = |p: &str| {
+            on_path().find(|r| !r.root && r.prefix != "/" && matches_prefix(&r.prefix, p))
+        };
+        let referer = req
+            .headers()
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|u| u.split_once("://"))
+            .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+            .map(|p| p.split(['?', '#']).next().unwrap_or(p));
+        if let Some(r) = referer.and_then(prefixed) {
+            return Some((r, false));
+        }
+        // ponytail: one cookie per domain, so two apps open in two tabs share
+        // it; Referer covers almost every request anyway.
+        let cookie_app = cookie_value(req, APP_COOKIE)
+            .and_then(|v| on_path().find(|r| r.prefix != "/" && r.prefix == v));
+        if let Some(r) = cookie_app.filter(|r| r.root || !is_navigation(req)) {
+            return Some((r, false));
+        }
+        direct.or(cookie_app).map(|r| (r, false))
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
         let path = req.uri().path().to_string();
-        let Some(route) = self
-            .routes
-            .iter()
-            .find(|r| matches_prefix(&r.prefix, &path))
-        else {
+        let navigation = is_navigation(&req);
+        let Some((route, strip)) = self.pick(&req, &path) else {
             return text(StatusCode::NOT_FOUND, "Not found\n");
         };
+        // `web_root`: `/ollama/x?q` → `/x?q`, and this browser's root is now ollama.
+        if strip && route.root {
+            let rest = &path[route.prefix.len()..];
+            let rest = if rest.is_empty() { "/" } else { rest };
+            let q = req
+                .uri()
+                .query()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default();
+            return redirect(&format!("{rest}{q}"), Some(&app_cookie(route)));
+        }
         // `/ollama` → `/ollama/` so relative links resolve under the prefix.
-        if route.prefix != "/" && path == route.prefix {
+        if strip && path == route.prefix {
             let q = req
                 .uri()
                 .query()
@@ -193,8 +257,16 @@ impl WebGateway {
                 }
             }
         }
-        match self.proxy(route, req).await {
-            Ok(r) => r,
+        match self.proxy(route, req, strip).await {
+            Ok(mut r) => {
+                // Remember the app of this page for its sub-resources.
+                if navigation && route.host.is_none() {
+                    if let Ok(v) = HeaderValue::from_str(&app_cookie(route)) {
+                        r.headers_mut().append(header::SET_COOKIE, v);
+                    }
+                }
+                r
+            }
             Err(e) => {
                 warn!(event = "target.web_upstream_failed", route = %route.name, error.message = %e);
                 text(
@@ -251,10 +323,15 @@ impl WebGateway {
         }
     }
 
-    async fn proxy(&self, route: &WebRoute, mut req: Request<Incoming>) -> Result<Response<Body>> {
+    async fn proxy(
+        &self,
+        route: &WebRoute,
+        mut req: Request<Incoming>,
+        strip: bool,
+    ) -> Result<Response<Body>> {
         // Path under the prefix, query kept.
         let path = req.uri().path();
-        let rest = if route.prefix == "/" {
+        let rest = if !strip || route.prefix == "/" {
             path
         } else {
             &path[route.prefix.len()..]
@@ -265,6 +342,8 @@ impl WebGateway {
             None => rest.to_string(),
         };
         *req.uri_mut() = Uri::try_from(pq).context("rewrite URI")?;
+        // Browser may speak h2; loopback upstreams get HTTP/1.1.
+        *req.version_mut() = http::Version::HTTP_11;
         let headers = req.headers_mut();
         // Apps such as Ollama only accept their own Host.
         headers.insert(header::HOST, HeaderValue::from_str(&route.authority)?);
@@ -311,11 +390,20 @@ enum Access {
     Denied,
 }
 
-fn web_route(s: &crate::config::GatewayServiceConfig, path: &str) -> Result<WebRoute> {
+fn web_route(s: &crate::config::GatewayServiceConfig) -> Result<WebRoute> {
     if s.service_type != GatewayServiceType::Http {
         anyhow::bail!("web_path needs an http service");
     }
-    let prefix = normalize_prefix(path)?;
+    let host = match s.web_host.as_deref().map(|h| h.trim().to_ascii_lowercase()) {
+        Some(h) if is_hostname(&h) => Some(h),
+        Some(_) => anyhow::bail!("web_host must be a domain like app.example.com"),
+        None => None,
+    };
+    let prefix = match (&host, s.web_path.as_deref()) {
+        (Some(_), _) => "/".to_string(),
+        (None, Some(p)) => normalize_prefix(p)?,
+        (None, None) => anyhow::bail!("web_path or web_host needed"),
+    };
     let base = s.base_url_parsed()?;
     let authority = base
         .strip_prefix("http://")
@@ -336,10 +424,12 @@ fn web_route(s: &crate::config::GatewayServiceConfig, path: &str) -> Result<WebR
     }
     Ok(WebRoute {
         name: s.name.clone(),
+        root: host.is_none() && prefix != "/" && s.web_root,
         prefix,
         authority,
         public: s.web_access == WebAccess::Public,
         inject,
+        host,
     })
 }
 
@@ -363,6 +453,63 @@ fn matches_prefix(prefix: &str, path: &str) -> bool {
     prefix == "/"
         || path == prefix
         || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+/// `Host` (h1) or `:authority` (h2), lowercase, without port.
+fn request_host(req: &Request<Incoming>) -> Option<String> {
+    let h = req.uri().host().or_else(|| {
+        req.headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+    })?;
+    let h = h.rsplit_once(':').map_or(h, |(name, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            name
+        } else {
+            h
+        }
+    });
+    Some(h.to_ascii_lowercase())
+}
+
+fn is_hostname(h: &str) -> bool {
+    h.contains('.')
+        && h.len() <= 253
+        && h.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn app_cookie(route: &WebRoute) -> String {
+    format!(
+        "{APP_COOKIE}={}; Path=/; Secure; SameSite=Lax",
+        route.prefix
+    )
+}
+
+/// Cookie naming the prefixed app last served (`/ollama`), for requests with no Referer.
+const APP_COOKIE: &str = "idr_app";
+
+/// Page load (not a script/style/fetch). No `Sec-Fetch-Dest` (curl, old
+/// browsers) counts as a page, so the path's own route wins.
+fn is_navigation(req: &Request<Incoming>) -> bool {
+    req.headers()
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .map_or(true, |d| matches!(d, "document" | "iframe" | "frame"))
+}
+
+fn cookie_value<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
+    req.headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -507,6 +654,8 @@ mod tests {
             authority: authority.clone(),
             public,
             inject: vec![],
+            host: None,
+            root: false,
         };
         let key = "k".repeat(32);
         let gw = Arc::new(WebGateway::new(
@@ -516,7 +665,7 @@ mod tests {
             vec![],
         ));
 
-        let get = |path: String, extra: Option<(&'static str, String)>| {
+        let get = |path: String, extra: Vec<(&'static str, String)>| {
             let gw = gw.clone();
             async move {
                 let (client, server) = tokio::io::duplex(64 * 1024);
@@ -526,7 +675,7 @@ mod tests {
                     .unwrap();
                 tokio::spawn(conn);
                 let mut b = Request::get(path).header("host", "go.example.com");
-                if let Some((k, v)) = extra {
+                for (k, v) in extra {
                     b = b.header(k, v);
                 }
                 let resp = tx
@@ -553,16 +702,16 @@ mod tests {
         };
 
         // Public site: open, Host rewritten, path kept.
-        let (s, body, ..) = get("/index.html".into(), None).await;
+        let (s, body, ..) = get("/index.html".into(), vec![]).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(body, format!("{authority} /index.html auth=false"));
 
         // Private without key: login page.
-        let (s, ..) = get("/ollama/api/tags".into(), None).await;
+        let (s, ..) = get("/ollama/api/tags".into(), vec![]).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         let (s, ..) = get(
             "/ollama/api/tags".into(),
-            Some(("authorization", "Bearer nope".into())),
+            vec![("authorization", "Bearer nope".into())],
         )
         .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -570,30 +719,194 @@ mod tests {
         // Bearer key: prefix stripped, key not forwarded.
         let (s, body, ..) = get(
             "/ollama/api/tags".into(),
-            Some(("authorization", format!("Bearer {key}"))),
+            vec![("authorization", format!("Bearer {key}"))],
         )
         .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(body, format!("{authority} /api/tags auth=false"));
 
         // One-time link: cookie set, redirected to the clean URL; cookie then works.
-        let (s, _, cookie, loc) = get(format!("/ollama/?a=1&idr_key={key}"), None).await;
+        let (s, _, cookie, loc) = get(format!("/ollama/?a=1&idr_key={key}"), vec![]).await;
         assert_eq!(s, StatusCode::SEE_OTHER);
         assert_eq!(loc.as_deref(), Some("/ollama/?a=1"));
         let cookie = cookie.unwrap();
         assert!(cookie.contains("HttpOnly") && cookie.contains("Secure"));
         let (s, body, ..) = get(
             "/ollama/?a=1".into(),
-            Some(("cookie", format!("x=1; idr_key={key}"))),
+            vec![("cookie", format!("x=1; idr_key={key}"))],
         )
         .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(body, format!("{authority} /?a=1 auth=false"));
 
+        // Root asset asked by a page under /ollama goes to that app, unstripped
+        // (private, so 401 without the key; the public "/" site would say 200).
+        let from_ollama = (
+            "referer",
+            "https://go.example.com/ollama/chat?x=1".to_string(),
+        );
+        let (s, ..) = get("/_app/start.js".into(), vec![from_ollama.clone()]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, body, ..) = get(
+            "/_app/start.js".into(),
+            vec![from_ollama, ("cookie", format!("idr_key={key}"))],
+        )
+        .await;
+        assert_eq!(
+            (s, body),
+            (
+                StatusCode::OK,
+                format!("{authority} /_app/start.js auth=false")
+            )
+        );
+        // Page loads remember their app for sub-resources.
+        let (_, _, cookie, _) = get(
+            "/ollama/".into(),
+            vec![("authorization", format!("Bearer {key}"))],
+        )
+        .await;
+        assert_eq!(
+            cookie.as_deref(),
+            Some("idr_app=/ollama; Path=/; Secure; SameSite=Lax")
+        );
+        let (_, _, cookie, _) = get("/".into(), vec![]).await;
+        assert_eq!(
+            cookie.as_deref(),
+            Some("idr_app=/; Path=/; Secure; SameSite=Lax")
+        );
+        // Module imported by a module (Referer is the script): cookie decides;
+        // a page load at the same path still gets the "/" site.
+        let app = ("cookie", "idr_app=/ollama".to_string());
+        let script = ("sec-fetch-dest", "script".to_string());
+        let (s, ..) = get("/src/dep.js".into(), vec![app.clone(), script]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let doc = ("sec-fetch-dest", "document".to_string());
+        let (s, ..) = get("/src/dep.js".into(), vec![app, doc]).await;
+        assert_eq!(s, StatusCode::OK);
+
         // Bare prefix redirects to the slash form.
-        let (s, _, _, loc) = get("/ollama".into(), None).await;
+        let (s, _, _, loc) = get("/ollama".into(), vec![]).await;
         assert_eq!(s, StatusCode::SEE_OTHER);
         assert_eq!(loc.as_deref(), Some("/ollama/"));
+    }
+
+    /// Upstream answering `<name> <path>`.
+    async fn named_upstream(name: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = up.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = up.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = format!("{name} {}", req.split(' ').nth(1).unwrap_or(""));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK
+Content-Length: {}
+Connection: close
+
+{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        authority
+    }
+
+    /// `(status, body, set-cookie, location)` for one GET.
+    async fn get_on(
+        gw: &Arc<WebGateway>,
+        host: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, String, Option<String>, Option<String>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(gw.clone().serve_http(server));
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let mut b = Request::get(path).header("host", host);
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        let resp = tx
+            .send_request(b.body(Full::new(Bytes::new())).unwrap())
+            .await
+            .unwrap();
+        let h = |n| {
+            resp.headers()
+                .get(n)
+                .map(|v: &HeaderValue| v.to_str().unwrap().to_string())
+        };
+        let (cookie, loc) = (h(header::SET_COOKIE), h(header::LOCATION));
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into(), cookie, loc)
+    }
+
+    /// Whole-domain services and "open at root" path services.
+    #[tokio::test]
+    async fn host_and_root_modes() {
+        let route =
+            |name: &str, authority: String, prefix: &str, host: Option<&str>, root| WebRoute {
+                name: name.into(),
+                prefix: prefix.into(),
+                authority,
+                public: true,
+                inject: vec![],
+                host: host.map(Into::into),
+                root,
+            };
+        let (chat, portal, site) = (
+            named_upstream("chat").await,
+            named_upstream("portal").await,
+            named_upstream("site").await,
+        );
+        let gw = Arc::new(WebGateway::new(
+            vec![
+                route("chat", chat.clone(), "/", Some("chat.example.com"), false),
+                route("chat-path", chat, "/ollama", None, true),
+                route("portal", portal, "/portal", None, false),
+                route("site", site, "/", None, false),
+            ],
+            None,
+            PathBuf::new(),
+            vec![],
+        ));
+        let go = "go.example.com";
+
+        // Own domain: every path, unstripped, even ones other services use.
+        let (_, body, cookie, _) = get_on(&gw, "Chat.Example.com:443", "/portal/x", &[]).await;
+        assert_eq!((body.as_str(), cookie), ("chat /portal/x", None));
+
+        // Open at root: /ollama/c/1?q moves to /c/1?q and remembers the app.
+        let (s, _, cookie, loc) = get_on(&gw, go, "/ollama/c/1?q=2", &[]).await;
+        assert_eq!(s, StatusCode::SEE_OTHER);
+        assert_eq!(loc.as_deref(), Some("/c/1?q=2"));
+        assert_eq!(
+            cookie.as_deref(),
+            Some("idr_app=/ollama; Path=/; Secure; SameSite=Lax")
+        );
+        let (_, _, _, loc) = get_on(&gw, go, "/ollama", &[]).await;
+        assert_eq!(loc.as_deref(), Some("/"));
+        // Then root pages *and* assets go to it, over the "/" site.
+        let jar = ("cookie", "idr_app=/ollama");
+        let doc = ("sec-fetch-dest", "document");
+        let (_, body, ..) = get_on(&gw, go, "/c/1", &[jar, doc]).await;
+        assert_eq!(body, "chat /c/1");
+        let (_, body, ..) = get_on(&gw, go, "/_app/x.js", &[jar]).await;
+        assert_eq!(body, "chat /_app/x.js");
+        // Other prefixes still win; without the cookie "/" is the site.
+        let (_, body, ..) = get_on(&gw, go, "/portal/a", &[jar]).await;
+        assert_eq!(body, "portal /a");
+        let (_, body, ..) = get_on(&gw, go, "/c/1", &[doc]).await;
+        assert_eq!(body, "site /c/1");
     }
 
     /// Custom-domain path: cert loaded from `cert_dir/<sni>/`, unknown SNI refused.
@@ -624,6 +937,8 @@ mod tests {
                 authority,
                 public: true,
                 inject: vec![],
+                host: None,
+                root: false,
             }],
             None,
             dir.path().to_path_buf(),
@@ -648,7 +963,9 @@ mod tests {
                 let (client, server) = tokio::io::duplex(64 * 1024);
                 tokio::spawn(gw.serve_tls(server));
                 let name = rustls::pki_types::ServerName::try_from(sni).unwrap();
-                tokio_rustls::TlsConnector::from(client_cfg).connect(name, client).await
+                tokio_rustls::TlsConnector::from(client_cfg)
+                    .connect(name, client)
+                    .await
             }
         };
 
