@@ -81,38 +81,40 @@ jobs:
             echo "CARGO_BUILD_RUSTFLAGS=-Lnative=${OPENSSL_PREFIX}/lib"
           } >> "${GITHUB_ENV}"
 
-      - name: Install native deps (Windows x64)
-        if: runner.os == 'Windows' && runner.arch == 'X64'
-        shell: pwsh
-        run: |
-          choco install openssl --no-progress
-          $root = "C:\Program Files\OpenSSL-Win64"
-          if (-not (Test-Path $root)) { $root = "C:\Program Files\OpenSSL" }
-          Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_ROOT_DIR=$root"
-          Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_DIR=$root"
-
-      # ARM64: the choco package is x64 only, so take Shining Light's ARM64 build of
-      # OpenSSL 3 (same vendor and layout as x64: lib\VC\arm64\MD, bin\lib*-3-arm64.dll;
-      # datachannel-sys looks for it). ring and aws-lc-sys need clang for this target.
-      - name: Install native deps (Windows ARM64)
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+      # OpenSSL 3 from Shining Light, the same vendor choco used, but pinned to major 3
+      # (choco moved to 4.x, which renames the DLLs) and retried (slproweb downloads
+      # sometimes break mid-transfer). Layout lib\VC\<arch>\MD, bin\lib*-3-<arch>.dll,
+      # which datachannel-sys and ci-stage-desktop.sh expect.
+      # ARM64 also needs clang for ring / aws-lc-sys.
+      - name: Install native deps (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $files = (Invoke-RestMethod https://slproweb.com/download/win32_openssl_hashes.json).files
-          $name = $files.PSObject.Properties.Name | Where-Object { $_ -match '^Win64ARMOpenSSL-3_[0-9_]+\.exe$' } |
-            Sort-Object { [version](($_ -replace '^Win64ARMOpenSSL-|\.exe$', '') -replace '_', '.') } | Select-Object -Last 1
-          if (-not $name) { throw 'no Win64ARMOpenSSL-3 installer listed' }
-          $f = $files.$name
-          Invoke-WebRequest $f.url -OutFile "$env:RUNNER_TEMP\$name"
-          if ((Get-FileHash "$env:RUNNER_TEMP\$name" -Algorithm SHA256).Hash -ne $f.sha256) { throw "sha256 mismatch for $name" }
-          Start-Process "$env:RUNNER_TEMP\$name" -ArgumentList '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
-          $root = "C:\Program Files\OpenSSL-Win64-ARM"
-          if (-not (Test-Path "$root\lib\VC\arm64\MD\libssl.lib")) { throw "OpenSSL ARM64 not found in $root" }
+          $arm = $env:RUNNER_ARCH -eq 'ARM64'
+          $prefix = if ($arm) { 'Win64ARMOpenSSL' } else { 'Win64OpenSSL' }
+          $root = if ($arm) { 'C:\Program Files\OpenSSL-Win64-ARM' } else { 'C:\Program Files\OpenSSL-Win64' }
+          $vc = if ($arm) { 'arm64' } else { 'x64' }
+          function Retry([scriptblock]$b) {
+            for ($i = 1; ; $i++) { try { return & $b } catch { if ($i -ge 4) { throw }; Write-Host "retry $i`: $_"; Start-Sleep -Seconds (10 * $i) } }
+          }
+          $files = (Retry { Invoke-RestMethod https://slproweb.com/download/win32_openssl_hashes.json }).files
+          $name = $files.PSObject.Properties.Name | Where-Object { $_ -match "^$prefix-3_[0-9_]+\.exe$" } |
+            Sort-Object { [version](($_ -replace "^$prefix-|\.exe$", '') -replace '_', '.') } | Select-Object -Last 1
+          if (-not $name) { throw "no $prefix-3 installer listed" }
+          $f = $files.$name; $exe = "$env:RUNNER_TEMP\$name"
+          # curl resumes (-C -) where a broken transfer stopped instead of starting over.
+          Retry {
+            curl.exe -fL --retry 5 --retry-all-errors --retry-delay 5 -C - -o $exe $f.url
+            if ($LASTEXITCODE) { throw "curl exit $LASTEXITCODE" }
+            if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $f.sha256) { Remove-Item $exe; throw "sha256 mismatch for $name" }
+          }
+          Start-Process $exe -ArgumentList '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          if (-not (Test-Path "$root\lib\VC\$vc\MD\libssl.lib")) { throw "OpenSSL not found in $root" }
           Write-Host "installed $name"
           Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_ROOT_DIR=$root"
           Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_DIR=$root"
-          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+          if ($arm -and -not (Get-Command clang -ErrorAction SilentlyContinue)) {
             if (-not (Test-Path 'C:\Program Files\LLVM\bin\clang.exe')) { choco install llvm -y --no-progress }
             Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
           }
