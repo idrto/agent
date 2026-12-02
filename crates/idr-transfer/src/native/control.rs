@@ -142,9 +142,7 @@ impl Handler for Control {
             Request::AgentStatus
             | Request::AgentShutdown
             | Request::AgentKeep { .. }
-            | Request::AgentAttach => {
-                return Response::err("unsupported")
-            }
+            | Request::AgentAttach => return Response::err("unsupported"),
             Request::Send { .. } | Request::List | Request::Peers => Some([0; 16]),
             Request::Status { id }
             | Request::Pause { id }
@@ -160,9 +158,7 @@ impl Handler for Control {
             Request::AgentStatus
             | Request::AgentShutdown
             | Request::AgentKeep { .. }
-            | Request::AgentAttach => {
-                Response::err("unsupported")
-            }
+            | Request::AgentAttach => Response::err("unsupported"),
             Request::Send { target, paths } => match queue_paths(m, &target, &paths) {
                 Ok(t) => Response::ok(info_json(&m.status(&t).unwrap())),
                 Err(e) => {

@@ -246,7 +246,10 @@ mod tests {
     #[test]
     fn dns_fqhn_encodes_and_is_idempotent() {
         let want = "laptop--muzamiltest9-40gmail-2ecom.idr.to";
-        assert_eq!(dns_fqhn("laptop--muzamiltest9@gmail.com.idr.to").unwrap(), want);
+        assert_eq!(
+            dns_fqhn("laptop--muzamiltest9@gmail.com.idr.to").unwrap(),
+            want
+        );
         assert_eq!(dns_fqhn("Laptop--muzamiltest9@gmail.com").unwrap(), want);
         assert_eq!(dns_fqhn(want).unwrap(), want);
         assert_eq!(

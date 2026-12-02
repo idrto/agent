@@ -84,7 +84,8 @@ impl IpcConfig {
         let ok = |s: &str, max: usize| {
             !s.is_empty()
                 && s.len() <= max
-                && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         };
         anyhow::ensure!(
             ok(f, 16) && ok(p, 64),
@@ -964,18 +965,26 @@ mod profile_config_tests {
 
     #[test]
     fn ipc_name_carries_flavor_and_profile() {
-        let c: IpcConfig =
-            toml::from_str("flavor = 'dev'\nprofile_id = '0190f1a2-7b3c'").unwrap();
+        let c: IpcConfig = toml::from_str("flavor = 'dev'\nprofile_id = '0190f1a2-7b3c'").unwrap();
         assert_eq!(c.agent_name().unwrap(), "target-agent-dev-0190f1a2-7b3c");
     }
 
     #[test]
     fn ipc_name_rejects_half_or_unsafe_values() {
-        let half = IpcConfig { flavor: "dev".into(), profile_id: String::new() };
+        let half = IpcConfig {
+            flavor: "dev".into(),
+            profile_id: String::new(),
+        };
         assert!(half.agent_name().is_err());
-        let bad = IpcConfig { flavor: "dev".into(), profile_id: "../x".into() };
+        let bad = IpcConfig {
+            flavor: "dev".into(),
+            profile_id: "../x".into(),
+        };
         assert!(bad.agent_name().is_err());
-        let upper = IpcConfig { flavor: "Prod".into(), profile_id: "a".into() };
+        let upper = IpcConfig {
+            flavor: "Prod".into(),
+            profile_id: "a".into(),
+        };
         assert!(upper.agent_name().is_err());
     }
 

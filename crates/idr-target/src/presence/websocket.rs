@@ -189,7 +189,11 @@ impl PresenceWebSocketClient {
                         // Once per streak: the repeats only lengthen the wait.
                         error!(event = "presence.registration_superseded", role = role_label, error.type = "superseded", backoff_ms = wait.as_millis() as u64, "another agent with this host's identity registered with Presence; backing off");
                     } else {
-                        debug!(event = "presence.registration_superseded_again", role = role_label, backoff_ms = wait.as_millis() as u64);
+                        debug!(
+                            event = "presence.registration_superseded_again",
+                            role = role_label,
+                            backoff_ms = wait.as_millis() as u64
+                        );
                     }
                     superseded_backoff = (superseded_backoff * 2).min(SUPERSEDED_BACKOFF_MAX);
                     backoff = self.cfg.reconnect_initial();
@@ -787,8 +791,13 @@ mod tests {
 
     #[test]
     fn only_the_superseded_code_counts() {
-        assert!(closed_as_superseded(&app_close(idr_protocol::CLOSE_SUPERSEDED)));
-        assert!(!closed_as_superseded(&app_close(0)), "a normal close reconnects at once");
+        assert!(closed_as_superseded(&app_close(
+            idr_protocol::CLOSE_SUPERSEDED
+        )));
+        assert!(
+            !closed_as_superseded(&app_close(0)),
+            "a normal close reconnects at once"
+        );
         assert!(!closed_as_superseded(&quinn::ConnectionError::TimedOut));
     }
 }

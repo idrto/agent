@@ -25,7 +25,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
 fn env_num(key: &str, default: u64) -> u64 {
-    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 struct AddrConnector(SocketAddr);
@@ -83,7 +86,10 @@ fn registry(echo: SocketAddr, bulk: SocketAddr) -> Arc<ConnectorRegistry> {
 fn process_cpu_secs() -> f64 {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let z = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
     let (mut c, mut e, mut k, mut u) = (z, z, z, z);
     // SAFETY: pseudo-handle of this process; all out-pointers are valid.
     unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
@@ -143,7 +149,8 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    let (echo, bulk) = upstream_rt.block_on(async { (common::echo_server().await, bulk_server().await) });
+    let (echo, bulk) =
+        upstream_rt.block_on(async { (common::echo_server().await, bulk_server().await) });
     let services = registry(echo, bulk);
 
     let source_rt = tokio::runtime::Builder::new_multi_thread()

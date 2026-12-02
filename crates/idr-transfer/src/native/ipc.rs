@@ -60,7 +60,9 @@ pub enum Request {
     /// Graceful stop requested by a client; the agent drains, then exits 0.
     AgentShutdown,
     /// Keep running with no client attached (background profile).
-    AgentKeep { on: bool },
+    AgentKeep {
+        on: bool,
+    },
     /// Hold this connection as a lease (ADR-0020). The reply is the current
     /// status; after it the agent only pushes `{"event": …}` lines (`status`
     /// on change, `stopping` before an intentional exit) until either side
@@ -194,7 +196,10 @@ async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(stream: S, handler: Arc<d
         reader.get_mut().set_limit(MAX_LINE as u64);
         if let Ok(Request::AgentAttach) = serde_json::from_str::<Request>(&buf) {
             let Some((reply, events)) = handler.attach().await else {
-                if write_line(&mut w, &Response::err("unsupported")).await.is_err() {
+                if write_line(&mut w, &Response::err("unsupported"))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 continue;
@@ -570,7 +575,11 @@ mod imp {
             handler: Arc<dyn Handler>,
             mut shutdown: watch::Receiver<bool>,
         ) -> io::Result<()> {
-            let Listener { addr, sd, mut server } = self;
+            let Listener {
+                addr,
+                sd,
+                mut server,
+            } = self;
             loop {
                 tokio::select! {
                     r = server.connect() => r?,
@@ -652,9 +661,15 @@ mod tests {
         let task = tokio::spawn(first.serve(Arc::new(Echo), rx));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        let err = bind(addr.clone()).await.err().expect("duplicate bind refused");
+        let err = bind(addr.clone())
+            .await
+            .err()
+            .expect("duplicate bind refused");
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
-        assert!(call(&addr, &Request::List).await.unwrap().ok, "first still serves");
+        assert!(
+            call(&addr, &Request::List).await.unwrap().ok,
+            "first still serves"
+        );
 
         let _ = stop.send(true);
         let _ = task.await;
@@ -669,7 +684,9 @@ mod tests {
         async fn handle(&self, _: Request) -> Response {
             Response::err("unused")
         }
-        async fn attach(&self) -> Option<(Response, tokio::sync::mpsc::Receiver<serde_json::Value>)> {
+        async fn attach(
+            &self,
+        ) -> Option<(Response, tokio::sync::mpsc::Receiver<serde_json::Value>)> {
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             self.0.lock().unwrap().push(tx);
             Some((Response::ok(serde_json::json!({ "leases": 1 })), rx))
@@ -744,7 +761,9 @@ mod tests {
         let client = imp::connect(&addr).await.unwrap();
         let (r, mut w) = tokio::io::split(client);
         let mut r = BufReader::new(r);
-        w.write_all(b"{\"cmd\":\"agent_attach\"}\n{\"cmd\":\"list\"}\n").await.unwrap();
+        w.write_all(b"{\"cmd\":\"agent_attach\"}\n{\"cmd\":\"list\"}\n")
+            .await
+            .unwrap();
         assert_eq!(read_json_line(&mut r).await["error"], "unsupported");
         assert_eq!(read_json_line(&mut r).await["data"]["cmd"], "list");
         let _ = stop.send(true);

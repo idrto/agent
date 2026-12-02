@@ -174,10 +174,7 @@ type Transfers = (
 );
 
 /// Start file transfer when `[file_transfer]` is enabled.
-fn start_transfers(
-    cfg: &Config,
-    dp: Option<&idr_dp::DeviceIdentity>,
-) -> Result<Option<Transfers>> {
+fn start_transfers(cfg: &Config, dp: Option<&idr_dp::DeviceIdentity>) -> Result<Option<Transfers>> {
     use idr_transfer::policy::{PeerRule, PolicyEngine, ReceivePolicy};
     let ft = &cfg.file_transfer;
     if !ft.enabled {
@@ -337,7 +334,10 @@ impl AgentControl {
 
     /// Sent before every intentional exit, so clients don't restart the agent.
     fn stopping(&self, reason: &str) {
-        self.push(serde_json::json!({ "event": "stopping", "reason": reason }), true);
+        self.push(
+            serde_json::json!({ "event": "stopping", "reason": reason }),
+            true,
+        );
     }
 
     fn status(&self) -> serde_json::Value {
@@ -345,8 +345,16 @@ impl AgentControl {
         let presence: Vec<_> = ["primary", "secondary"]
             .iter()
             .map(|role| {
-                let g = self.metrics.presence_connected.with_label_values(&[role]).get();
-                let at = self.metrics.presence_superseded_at.with_label_values(&[role]).get();
+                let g = self
+                    .metrics
+                    .presence_connected
+                    .with_label_values(&[role])
+                    .get();
+                let at = self
+                    .metrics
+                    .presence_superseded_at
+                    .with_label_values(&[role])
+                    .get();
                 serde_json::json!({
                     "role": role,
                     "connected": g == 1,
@@ -398,7 +406,8 @@ impl AgentControl {
                     );
                 if idle {
                     let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
-                    *lock(&self.idle_deadline) = Some(unix_now() + grace.saturating_sub(since.elapsed()).as_secs());
+                    *lock(&self.idle_deadline) =
+                        Some(unix_now() + grace.saturating_sub(since.elapsed()).as_secs());
                     if since.elapsed() >= grace {
                         let _ = self.stop.try_send("idle");
                         return;
@@ -415,7 +424,10 @@ impl AgentControl {
             }
             if now != last {
                 last = now;
-                self.push(serde_json::json!({ "event": "status", "data": self.status() }), false);
+                self.push(
+                    serde_json::json!({ "event": "status", "data": self.status() }),
+                    false,
+                );
             }
         }
     }
@@ -870,7 +882,10 @@ async fn run_service(
     for task in tasks {
         // A Presence client blocked on a live socket must not hold the exit.
         let abort = task.abort_handle();
-        if tokio::time::timeout(std::time::Duration::from_secs(5), task).await.is_err() {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .is_err()
+        {
             abort.abort();
         }
     }

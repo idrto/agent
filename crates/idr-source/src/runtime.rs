@@ -548,7 +548,8 @@ impl SourceRuntime {
 /// its `presence_error`), before any answer: another node may still reach it.
 fn target_unreachable_via_presence(e: &IdrError) -> bool {
     e.kind() == IdrErrorKind::SignalingFailed
-        && (e.message.starts_with("target_not_registered") || e.message.starts_with("session_failed"))
+        && (e.message.starts_with("target_not_registered")
+            || e.message.starts_with("session_failed"))
 }
 
 /// One INFO per connect phase (a handful per connect): milliseconds since the

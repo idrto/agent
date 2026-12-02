@@ -99,8 +99,10 @@ impl PepClient {
         &self,
         order: impl IntoIterator<Item = usize>,
     ) -> Result<PepSession> {
-        let servers: std::collections::VecDeque<&PresenceServer> =
-            order.into_iter().filter_map(|i| self.servers.get(i)).collect();
+        let servers: std::collections::VecDeque<&PresenceServer> = order
+            .into_iter()
+            .filter_map(|i| self.servers.get(i))
+            .collect();
         if servers.is_empty() {
             return Err(IdrError::new(
                 IdrErrorKind::SignalingFailed,
