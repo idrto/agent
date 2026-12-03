@@ -17,7 +17,6 @@ native = [
     "dep:tokio-tungstenite",
     "dep:webpki-roots",
     "dep:ed25519-dalek",
-    "dep:base64",
     "dep:chrono",
     "dep:futures",
     "dep:idr-dp",
@@ -30,7 +29,6 @@ idr-core = { workspace = true } # traits only; no TCP net for browser WASM
 idr-protocol = { workspace = true }
 idr-dp = { workspace = true, optional = true }
 async-trait = "0.1"
-base64 = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }

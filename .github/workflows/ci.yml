@@ -48,18 +48,9 @@ jobs:
           if command -v dart >/dev/null 2>&1; then
             dart pub get --directory packages/idr_core_ffi
             dart pub get --directory packages/idr_client
-            dart pub get --directory packages/idr_http
-            dart analyze packages/idr_core_ffi packages/idr_client packages/idr_http
+            dart analyze packages/idr_core_ffi packages/idr_client
           else
             echo "dart not installed; skipping"
-          fi
-      - name: flutter packages (if flutter available)
-        run: |
-          if command -v flutter >/dev/null 2>&1; then
-            (cd packages/idr_secure_storage && flutter pub get && flutter test)
-            (cd packages/idr_cli && flutter pub get)
-          else
-            echo "flutter not installed; skipping secure_storage/cli"
           fi
 
   # Unified logging/tracing gates (docs/observability/07 §3): idr-telemetry, idr_telemetry,

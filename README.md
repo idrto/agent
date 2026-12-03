@@ -10,7 +10,7 @@ Source Agent + Target Agent. **This is the sole agent monorepo** (Phase 6 cutove
 - **Mobile Source:** direct streams via C ABI / Dart — **no localhost proxy** in the default SDK.
 - **PEP (Presence):** agents dial **QUIC first**, **WSS fallback**.
 - **Delegate Permissions:** agents use [`dp-sdk`](https://github.com/2keyapp/dp-sdk) (`dp-rust` / `dp-rust-mtls`) for CapabilityCredential + client cert materialization.
-- **Secrets:** Dart/Flutter hosts use [`fl-start/flutter_secure_storage`](https://github.com/fl-start/flutter_secure_storage) via `packages/idr_secure_storage`. Headless Rust services inject identity JSON at process start.
+- **Secrets:** identity persistence is host-owned. The application SDKs manage device enrollment and identity storage; headless Rust services inject identity JSON at process start.
 
 ## Workspace layout
 
@@ -28,11 +28,11 @@ agent/
 │   └── idr-target/       # Presence + WebRTC + generic [[services]] gateway
 ├── packages/
 │   ├── idr_core_ffi/
-│   ├── idr_dp_ffi/       # deprecated re-export; IdrDpCrypto is in idr_target
+│   ├── idr_dp_ffi/       # shared Source/Target crypto FFI bindings
 │   ├── idr_client/       # embeddable Dart Source API
-│   ├── idr_http/
-│   ├── idr_secure_storage/  # flutter_secure_storage (fl-start)
-│   └── idr_cli/          # Flutter desktop CLI
+│   ├── idr_telemetry/
+│   ├── idr_telemetry_flutter/
+│   └── idr_diag/         # diagnostics CLI and telemetry CI checks
 ├── services/
 │   ├── target-agent/     # desktop Target service + CLI
 │   ├── source-agent/     # desktop Source service + CLI
@@ -76,18 +76,10 @@ cargo run -p source-agent -- connect cam1.acme.idr.to --service https
 
 ```dart
 import 'package:idr_client/idr_client.dart';
-import 'package:idr_secure_storage/idr_secure_storage.dart';
-
-final secrets = DpSecretStore(store: FlutterSecureKvStore());
-final bundle = await secrets.loadIdentity();
-
 final runtime = await IdrRuntime.create(
   useMock: false,
   authToken: '...', // Bearer / device token from @idrto/api
 );
-if (bundle != null) {
-  // Optional: inject DP identity via C ABI when isolate wiring is available.
-}
 final session = await runtime.connect('cam1.acme.idr.to');
 ```
 
@@ -98,13 +90,12 @@ final session = await runtime.connect('cam1.acme.idr.to');
 - `[plugins].http` still enables nginx `http`/`https` site connectors.
 - ADRs: [0013](docs/adr/0013-target-plugins-catalog.md), [0014](docs/adr/0014-api-backed-auth.md), [0015](docs/adr/0015-libdatachannel-required.md), [0016](docs/adr/0016-generic-service-gateway.md).
 
-### Flutter desktop CLI (secrets in secure storage)
+### Desktop CLIs
 
-```bash
-cd packages/idr_cli
-flutter pub get
-flutter run -d windows --dart-define=... # or: dart run bin/idr_cli.dart doctor
-```
+Use the application [Source CLI](../../applications/apps/idr_sources_cli/README.md)
+and [Target CLI](../../applications/apps/idr_target_cli/README.md). The application
+[Source SDK](../../applications/apps/sdks/idr_source/README.md) also provides device
+enrollment and identity management over these packages.
 
 ## E2E runbook
 

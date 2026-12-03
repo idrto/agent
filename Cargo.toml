@@ -51,7 +51,6 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "serde", "pkcs8", "pem"] }
 futures = "0.3"
-hex = "0.4"
 http = "1"
 parking_lot = "0.12"
 postcard = { version = "1", features = ["alloc"] }
@@ -79,9 +78,7 @@ webpki-roots = "0.26"
 unicode-normalization = "0.1"
 zeroize = "1"
 criterion = { version = "0.5", features = ["async_tokio"] }
-proptest = "1"
 tempfile = "3"
-tokio-test = "0.4"
 
 clap = { version = "4", features = ["derive", "env"] }
 dp-rust = { git = "https://github.com/2keyapp/dp-sdk.git", branch = "main" }
@@ -93,9 +90,7 @@ idr-core = { path = "crates/idr-core", default-features = false }
 idr-webrtc = { path = "crates/idr-webrtc" }
 idr-signaling = { path = "crates/idr-signaling", default-features = false }
 idr-dp = { path = "crates/idr-dp" }
-idr-dp-ffi = { path = "crates/idr-dp-ffi" }
 idr-source = { path = "crates/idr-source", default-features = false }
-idr-c-api = { path = "crates/idr-c-api" }
 idr-wasm = { path = "crates/idr-wasm" }
 idr-target = { path = "crates/idr-target" }
 idr-transfer = { path = "crates/idr-transfer" }

@@ -1,5 +1,0 @@
-analysis_options.yaml
-.dart_tool/
-.packages
-pubspec.lock
-build/

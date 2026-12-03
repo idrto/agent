@@ -25,4 +25,3 @@ uuid = { workspace = true }
 getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
-proptest = { workspace = true }
