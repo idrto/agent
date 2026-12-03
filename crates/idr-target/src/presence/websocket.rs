@@ -44,7 +44,9 @@ use crate::presence::endpoint::{
 };
 use crate::presence::outbox::PresenceSignalingOutbox;
 use crate::presence::quic_client::PresenceQuicClient;
-use crate::presence::registration::{build_registration, build_unregistration};
+use crate::presence::registration::{
+    build_registration, build_unregistration, entitlement_jwt_expired,
+};
 use crate::relay::descriptor::{ConnectionAuthorization, StableRelayDescriptor};
 use crate::relay::RelayConnectionManager;
 use crate::shutdown::ShutdownCoordinator;
@@ -163,6 +165,16 @@ impl PresenceWebSocketClient {
                         warn!(event = "presence.network_change_turn_reprobe_request_failed", error.message = %e);
                     }
                 }
+            }
+            // Expired entitlement on disk (e.g. the trial ended): Presence would
+            // refuse it. Wait for the app to write a new one instead of
+            // re-dialing; open P2P sessions are not affected.
+            if self.entitlement_on_disk_expired() {
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(10)) => {}
+                    _ = self.shutdown.wait_for_drain() => break,
+                }
+                continue;
             }
             let network = PresenceNetworkCaps::from_detect(&caps);
             // A connect attempt can take its full timeout; a drain cancels it.
@@ -356,6 +368,17 @@ impl PresenceWebSocketClient {
             }
         }
         Ok(SessionEnd::Closed)
+    }
+
+    fn entitlement_on_disk_expired(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        matches!(
+            self.reg_cfg.resolve_entitlement_jwt(),
+            Ok(Some(jwt)) if entitlement_jwt_expired(&jwt, now)
+        )
     }
 
     /// Resolves once the entitlement JWT on disk differs from the registered one.

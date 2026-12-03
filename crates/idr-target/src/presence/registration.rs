@@ -51,6 +51,27 @@ pub fn build_registration(
     Ok(reg)
 }
 
+/// Presence's leeway on the entitlement JWT `exp` (auth::authorize).
+const PRESENCE_JWT_LEEWAY_SECS: i64 = 30;
+
+/// Whether Presence would refuse this JWT as expired. A Billing trial that
+/// ended (`trial_expired`) leaves the last JWT on disk until the app writes a
+/// new one; dialing Presence with it only loops on refused registrations.
+/// Unparseable tokens are not "expired": Presence decides.
+pub fn entitlement_jwt_expired(jwt: &str, now_unix: i64) -> bool {
+    use base64::Engine as _;
+    let Some(payload) = jwt.split('.').nth(1) else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("exp").and_then(|e| e.as_i64()))
+        .is_some_and(|exp| now_unix > exp.saturating_add(PRESENCE_JWT_LEEWAY_SECS))
+}
+
 pub fn build_unregistration(
     identity: &TargetIdentity,
     fqhn: &str,
@@ -126,6 +147,21 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use std::io::Write;
+
+    fn jwt(payload: serde_json::Value) -> String {
+        use base64::Engine as _;
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!("h.{}.s", b.encode(payload.to_string()))
+    }
+
+    #[test]
+    fn expired_entitlement_matches_presence_leeway() {
+        let t = jwt(serde_json::json!({ "exp": 1_000 }));
+        assert!(!entitlement_jwt_expired(&t, 1_030), "within leeway");
+        assert!(entitlement_jwt_expired(&t, 1_031));
+        assert!(!entitlement_jwt_expired(&jwt(serde_json::json!({})), 9_999));
+        assert!(!entitlement_jwt_expired("not-a-jwt", 9_999));
+    }
 
     #[test]
     fn registration_includes_webrtc_when_enabled() {
