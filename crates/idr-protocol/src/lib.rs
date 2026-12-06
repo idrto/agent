@@ -3,6 +3,7 @@
 //! Canonical copy lives in the agent monorepo (idr-protocol). Keep presence and relay copies in sync until they depend on this crate.
 //! Keep all copies in sync; see docs/PROTOCOL.md for the specification.
 
+pub mod authz;
 pub mod billing_party;
 pub mod crypto;
 pub mod discovery;

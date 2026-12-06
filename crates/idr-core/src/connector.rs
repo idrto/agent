@@ -12,6 +12,9 @@ use crate::error::{IdrError, IdrErrorKind, Result};
 /// Named allowlisted Target service.
 #[derive(Debug, Clone)]
 pub struct NamedService {
+    /// Permanent service ID that Source grants name (see `[[services]].id`).
+    /// None for built-in services: only an all-services grant reaches them.
+    pub id: Option<String>,
     pub name: String,
     pub kind: StreamKind,
     pub meta: StreamOpenMeta,
@@ -26,6 +29,7 @@ pub struct NamedService {
 impl NamedService {
     pub fn new(name: impl Into<String>, kind: StreamKind, meta: StreamOpenMeta) -> Self {
         Self {
+            id: None,
             name: name.into(),
             kind,
             meta,
@@ -42,6 +46,11 @@ impl NamedService {
     ) -> Self {
         self.credential_mode = mode;
         self.require_upstream_tls = require_upstream_tls;
+        self
+    }
+
+    pub fn with_id(mut self, id: Option<String>) -> Self {
+        self.id = id.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
         self
     }
 
@@ -117,6 +126,11 @@ impl ConnectorRegistry {
             meta.service_name = Some(svc.name.clone());
         }
         Ok((svc.kind, meta))
+    }
+
+    /// Every registered service (name, permanent ID).
+    pub fn services(&self) -> impl Iterator<Item = &NamedService> {
+        self.services.iter().map(|(s, _)| s)
     }
 
     /// Catalog of registered service names (for Presence advertisement).

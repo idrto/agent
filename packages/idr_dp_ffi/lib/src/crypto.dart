@@ -81,12 +81,15 @@ abstract interface class IdrCrypto {
     String? issuerChainPem,
   });
 
-  /// Subordinate (zone) CA cert PEM — CA, path length 0 — for [childPublicJwk],
-  /// signed by the parent CA. Common names are SKIs by convention.
+  /// Subordinate CA cert PEM for [childPublicJwk], signed by the parent CA.
+  /// [pathLen]: CAs it may sign below it — 2 device intermediate (R1/R2),
+  /// 1 zone CA that signs sub-zones, 0 (default) leaves only. Common names
+  /// are SKIs by convention.
   String signIntermediateCa({
     required Map<String, dynamic> childPublicJwk,
     required String childCommonName,
     required Map<String, dynamic> parentPrivateJwk,
     required String parentCommonName,
+    int pathLen = 0,
   });
 }

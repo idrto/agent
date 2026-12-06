@@ -138,12 +138,35 @@ pub fn sign_intermediate_ca_json(
     parent_private_jwk_json: &str,
     parent_common_name: &str,
 ) -> Result<String, DpCryptoError> {
+    sign_ca_with_path_len_json(
+        child_public_jwk_json,
+        child_common_name,
+        parent_private_jwk_json,
+        parent_common_name,
+        0,
+    )
+}
+
+/// Like [`sign_intermediate_ca_json`] with an explicit pathLenConstraint:
+/// 2 for a device intermediate (R1/R2), 1 for a zone CA that may sign its
+/// sub-zones, 0 for a sub-zone CA. At most 2 (the V1 hierarchy depth).
+pub fn sign_ca_with_path_len_json(
+    child_public_jwk_json: &str,
+    child_common_name: &str,
+    parent_private_jwk_json: &str,
+    parent_common_name: &str,
+    path_len: u8,
+) -> Result<String, DpCryptoError> {
+    if path_len > 2 {
+        return Err(DpCryptoError::Json("path length above 2".into()));
+    }
     Ok(sign_intermediate_ca(SignIntermediateCaParams {
         child_public_jwk: &parse_jwk(child_public_jwk_json)?,
         child_common_name,
         parent_private_jwk: &parse_jwk(parent_private_jwk_json)?,
         parent_common_name,
         not_after_days: None,
+        path_len: Some(path_len),
     })?)
 }
 
@@ -240,5 +263,60 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(root_pem.trim()));
+    }
+
+    /// pathLenConstraint of a CA cert PEM (BasicConstraints `cA TRUE, n`).
+    fn path_len(pem: &str) -> Option<u8> {
+        use base64::Engine;
+        let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+        der.windows(8)
+            .find(|w| w[..7] == [0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01])
+            .map(|w| w[7])
+    }
+
+    /// V1 hierarchy (ADR-0021 addendum / Enterprise V1 §4): root → device
+    /// intermediate R1 (2) → zone CA (1) → sub-zone CA (0) → leaf, each
+    /// signed by its parent and nothing deeper than 2.
+    #[test]
+    fn v1_hierarchy_device_intermediate_zone_subzone_leaf() {
+        use dp_rust_mtls::verify_ed25519_cert_against_issuer;
+        let jwk = |v: &serde_json::Value| serde_json::to_string(v).unwrap();
+        let root = dp_rust_mtls::generate_ed25519().unwrap();
+        let root_pem = ca_cert_pem_from_jwk_json(&jwk(&root.private_jwk), &root.ski).unwrap();
+        let mut parent = (jwk(&root.private_jwk), root.ski.clone(), root_pem.clone());
+        let mut chain = vec![root_pem.clone()];
+        let mut levels = vec![serde_json::json!({"ski": root.ski, "publicJwk": root.public_jwk, "certPem": root_pem})];
+        for want in [2u8, 1, 0] {
+            let k = dp_rust_mtls::generate_ed25519().unwrap();
+            let pem = sign_ca_with_path_len_json(&jwk(&k.public_jwk), &k.ski, &parent.0, &parent.1, want)
+                .unwrap();
+            assert!(verify_ed25519_cert_against_issuer(&pem, &parent.2).unwrap());
+            assert_eq!(path_len(&pem), Some(want));
+            chain.insert(0, pem.clone());
+            levels.push(serde_json::json!({"ski": k.ski, "publicJwk": k.public_jwk, "certPem": pem}));
+            parent = (jwk(&k.private_jwk), k.ski.clone(), pem);
+        }
+        // The sub-zone CA signs a leaf whose chain runs to the root.
+        let member = generate_ed25519_material().unwrap();
+        let csr = build_csr(&member.private_pem.expose(), "m2.game.fin--acme").unwrap();
+        let leaf = sign_csr_with_issuer_chain(&csr, &parent.0, &parent.1, &chain.concat(), None).unwrap();
+        assert!(verify_ed25519_cert_against_issuer(&leaf.leaf_pem, &parent.2).unwrap());
+        assert!(leaf.chain_pem.contains(root_pem.trim()));
+        // Billing's CA-chain tests use real certs from here (public parts only).
+        if let Ok(out) = std::env::var("IDR_WRITE_CA_HIERARCHY") {
+            let fixture = serde_json::json!({
+                "_note": "Test-only V1 CA hierarchy from idr-dp v1_hierarchy_device_intermediate_zone_subzone_leaf (IDR_WRITE_CA_HIERARCHY=<path>).",
+                "root": levels[0], "device": levels[1], "zone": levels[2], "subzone": levels[3],
+                "subzoneSignedLeafPem": leaf.leaf_pem,
+            });
+            std::fs::write(out, serde_json::to_string_pretty(&fixture).unwrap()).unwrap();
+        }
+        // Deeper than the V1 hierarchy is refused.
+        let k = dp_rust_mtls::generate_ed25519().unwrap();
+        assert!(sign_ca_with_path_len_json(&jwk(&k.public_jwk), &k.ski, &parent.0, &parent.1, 3).is_err());
+        // The default stays a leaf-only CA.
+        let z = sign_intermediate_ca_json(&jwk(&k.public_jwk), &k.ski, &jwk(&root.private_jwk), &root.ski).unwrap();
+        assert_eq!(path_len(&z), Some(0));
     }
 }

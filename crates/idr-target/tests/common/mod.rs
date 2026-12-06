@@ -197,7 +197,11 @@ impl WebRtcSignalingClient for LoopPresence {
             signature: String::new(),
         };
         let (tx, rx) = mpsc::unbounded_channel();
+        let live = sessions
+            .authz
+            .register(offer.connection_id, offer.source.policy.clone());
         let rt = SessionRuntime {
+            live,
             offer,
             ice_servers: target_ice,
             ice_transport_policy: policy,

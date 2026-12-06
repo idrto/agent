@@ -200,6 +200,8 @@ attributes:
   message: { type: string, class: public }
   zone: { type: string, class: public }
   ski: { type: string, class: pseudonymous }
+  sessions: { type: int, class: public }
+  changed: { type: int, class: public }
   ice_count: { type: string, class: public }
   upstream: { type: string, class: network }
   via: { type: string, class: public }

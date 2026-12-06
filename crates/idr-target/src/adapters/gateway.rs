@@ -36,6 +36,7 @@ impl ServiceGatewayConnector {
 
     pub fn named_service(cfg: GatewayServiceConfig) -> (NamedService, Arc<dyn Connector>) {
         let name = cfg.name.clone();
+        let id = cfg.id.clone();
         let fqhn = cfg.target_fqhn.clone().unwrap_or_default();
         let transport = match cfg.service_type {
             GatewayServiceType::Http => idr_protocol::stream_mux::ServiceTransportKind::Http,
@@ -63,7 +64,8 @@ impl ServiceGatewayConnector {
                 },
             )
             .with_credential_policy(mode.into(), require_tls)
-            .with_transport_kind(transport),
+            .with_transport_kind(transport)
+            .with_id(id),
             connector,
         )
     }

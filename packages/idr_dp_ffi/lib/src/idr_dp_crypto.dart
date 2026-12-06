@@ -31,6 +31,10 @@ typedef _SignCsrChainC = Int32 Function(Pointer<Utf8>, Pointer<Utf8>,
     Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Pointer<Utf8>>);
 typedef _SignCsrChainD = int Function(Pointer<Utf8>, Pointer<Utf8>,
     Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Pointer<Utf8>>);
+typedef _SignCaPathLenC = Int32 Function(Pointer<Utf8>, Pointer<Utf8>,
+    Pointer<Utf8>, Pointer<Utf8>, Int32, Pointer<Pointer<Utf8>>);
+typedef _SignCaPathLenD = int Function(Pointer<Utf8>, Pointer<Utf8>,
+    Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Pointer<Utf8>>);
 typedef _In4Out1C = Int32 Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
     Pointer<Utf8>, Pointer<Pointer<Utf8>>);
 typedef _In4Out1D = int Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
@@ -130,6 +134,9 @@ class IdrDpCrypto implements IdrCrypto, IdrCaBackupNative {
           'idr_dp_sign_csr_with_chain');
   late final _In4Out1D _signIntermediate =
       _lib.lookupFunction<_In4Out1C, _In4Out1D>('idr_dp_sign_intermediate_ca');
+  late final _SignCaPathLenD _signCaPathLen =
+      _lib.lookupFunction<_SignCaPathLenC, _SignCaPathLenD>(
+          'idr_dp_sign_ca_path_len');
   final _Out1D _generate;
   final _In2Out1D _buildCsr;
   final _SignD _sign;
@@ -239,6 +246,7 @@ class IdrDpCrypto implements IdrCrypto, IdrCaBackupNative {
     required String childCommonName,
     required Map<String, dynamic> parentPrivateJwk,
     required String parentCommonName,
+    int pathLen = 0,
   }) =>
       _withUtf8(
           jsonEncode(childPublicJwk),
@@ -248,8 +256,10 @@ class IdrDpCrypto implements IdrCrypto, IdrCaBackupNative {
                   jsonEncode(parentPrivateJwk),
                   (parent) => _withUtf8(
                       parentCommonName,
-                      (parentCn) => _call((out) => _signIntermediate(
-                          child, childCn, parent, parentCn, out))))));
+                      (parentCn) => _call((out) => pathLen == 0
+                          ? _signIntermediate(child, childCn, parent, parentCn, out)
+                          : _signCaPathLen(
+                              child, childCn, parent, parentCn, pathLen, out))))));
 
   late final _In2Out1D _caExport = _lib
       .lookupFunction<_In2Out1C, _In2Out1D>('idr_dp_ca_backup_export');

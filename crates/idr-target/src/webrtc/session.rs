@@ -1,5 +1,6 @@
 //! WebRTC responder session: SDP/ICE signaling + DataChannel mux bridge.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tracing::{debug, warn};
@@ -29,6 +30,8 @@ use idr_protocol::webrtc_signaling::{
 use idr_protocol::PROTOCOL_VERSION;
 
 pub struct SessionRuntime {
+    /// Current authorization (ADR 0022); starts as the offer's policy.
+    pub live: tokio::sync::watch::Receiver<crate::webrtc::authz::Live>,
     pub offer: WebRtcSessionOffer,
     pub ice_servers: Vec<IceServer>,
     pub ice_transport_policy: idr_protocol::webrtc_ice::IceTransportPolicy,
@@ -42,6 +45,29 @@ pub struct SessionRuntime {
     /// Peer binding and file transfer; None disables both (`idr.bind` /
     /// `idr.transfer` opens are refused).
     pub transfers: Option<Arc<TransferEndpoint>>,
+}
+
+impl SessionRuntime {
+    /// The Source's policy as of now. Withdrawn or lapsed access grants nothing.
+    pub fn policy_snapshot(&self) -> Option<idr_protocol::webrtc_signaling::SourcePolicy> {
+        let live = self.live.borrow();
+        let mut policy = live.policy.clone();
+        if live.denied.is_some() || live.lease_until <= tokio::time::Instant::now() {
+            if let Some(p) = policy.as_mut() {
+                p.allowed_services.clear();
+            }
+        }
+        policy
+    }
+}
+
+/// Service a Source `Open` asks for: its name, or `http`/`https` by kind.
+fn requested_service(kind: StreamKind, meta: &StreamOpenMeta) -> Option<&str> {
+    meta.service_name.as_deref().or(match kind {
+        StreamKind::HttpPassthrough => Some("http"),
+        StreamKind::TlsPassthrough => Some("https"),
+        StreamKind::TcpConnect => None,
+    })
 }
 
 /// Milliseconds since the responder started when a connect phase ends (two per session).
@@ -128,6 +154,12 @@ pub async fn run_responder_session(rt: SessionRuntime) -> anyhow::Result<()> {
     let mut local: Option<SessionLocal> = None;
     let mut answered = false;
     let answer_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    // Source-opened service streams → the service's permanent ID, so a
+    // narrower grant resets exactly the streams it no longer allows.
+    let mut opened: HashMap<u32, Option<String>> = HashMap::new();
+    let mut live = rt.live.clone();
+    let mut live_open = true;
+    let mut lease_until = live.borrow().lease_until;
 
     let result = loop {
         // Bulk waits while the DataChannel holds more than the low-water mark;
@@ -224,7 +256,7 @@ pub async fn run_responder_session(rt: SessionRuntime) -> anyhow::Result<()> {
                         .await?;
                     }
                     PeerEvent::BinaryMessage(bytes) => {
-                        match handle_mux_message(&bytes, &rt, session_id, &mut streams, local.as_ref()).await
+                        match handle_mux_message(&bytes, &rt, session_id, &mut streams, local.as_ref(), &mut opened).await
                         {
                             Ok(replies) => {
                                 for frame in replies {
@@ -307,6 +339,40 @@ pub async fn run_responder_session(rt: SessionRuntime) -> anyhow::Result<()> {
                     None => break Err(anyhow::anyhow!("outbound channel closed")),
                 }
             }
+            changed = live.changed(), if live_open => {
+                if changed.is_err() {
+                    live_open = false;
+                    continue;
+                }
+                let now = live.borrow_and_update().clone();
+                lease_until = now.lease_until;
+                if let Some(reason) = now.denied {
+                    tracing::info!(event = "webrtc.session_closed_access_withdrawn", session_id = %session_id, reason = %reason);
+                    break Err(anyhow::anyhow!("source access withdrawn: {reason}"));
+                }
+                let require = rt.policy.require_source_policy;
+                let cut: Vec<u32> = opened
+                    .iter()
+                    .filter(|(_, id)| {
+                        crate::webrtc::source_policy::service_allowed(now.policy.as_ref(), require, id.as_deref()).is_err()
+                    })
+                    .map(|(sid, _)| *sid)
+                    .collect();
+                for stream_id in cut {
+                    opened.remove(&stream_id);
+                    if let Some(frame) = streams.revoke(stream_id) {
+                        rt.sessions.stream_closed(session_id);
+                        tracing::info!(event = "webrtc.stream_closed_grant_withdrawn", session_id = %session_id, stream_id);
+                        if let Ok(b) = encode_datachannel_message(&frame) {
+                            let _ = peer.send_binary(&b);
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(lease_until) => {
+                tracing::warn!(event = "webrtc.session_closed_lease_expired", session_id = %session_id);
+                break Err(anyhow::anyhow!("source authorization lease expired"));
+            }
             _ = tokio::time::sleep(std::time::Duration::from_millis(5)), if !bulk_open => {}
             _ = tokio::time::sleep_until(answer_deadline), if !answered => {
                 break Err(anyhow::anyhow!(
@@ -362,6 +428,7 @@ async fn handle_mux_message(
     session_id: Uuid,
     streams: &mut MuxStreams,
     local: Option<&SessionLocal>,
+    opened: &mut HashMap<u32, Option<String>>,
 ) -> anyhow::Result<Vec<StreamFrame>> {
     let frame = decode_datachannel_message(bytes)?;
     match frame {
@@ -382,6 +449,13 @@ async fn handle_mux_message(
                 return Ok(open_local_service(
                     rt, stream_id, service, &meta, streams, local,
                 ));
+            }
+            if let Some(name) = requested_service(kind, &meta) {
+                if opened.len() >= 1024 {
+                    opened.retain(|id, _| streams.is_live(*id));
+                }
+                let id = rt.connectors.resolve(name).ok().and_then(|(s, _)| s.id.clone());
+                opened.insert(stream_id, id);
             }
             // Connect off the session loop; DATA is buffered until it completes.
             let rt2 = rt.clone();
@@ -415,6 +489,7 @@ async fn handle_mux_message(
             }
         }
         StreamFrame::Reset { stream_id, .. } => {
+            opened.remove(&stream_id);
             streams.on_reset(stream_id);
             rt.sessions.stream_closed(session_id);
         }
@@ -448,22 +523,15 @@ async fn handle_mux_message(
         StreamFrame::HelloAck { .. } => {}
         StreamFrame::ServicesCatalogRequest => {
             // A Source only sees the services its policy lets it open.
-            let (policy, require) = (
-                rt.offer.source.policy.as_ref(),
-                rt.policy.require_source_policy,
-            );
-            let services = crate::webrtc::source_policy::visible(
-                policy,
+            let (policy, require) = (rt.policy_snapshot(), rt.policy.require_source_policy);
+            let shown = crate::webrtc::source_policy::visible(
+                policy.as_ref(),
                 require,
-                rt.connectors.service_names(),
-                |n: &String| n.as_str(),
+                rt.connectors.services().collect(),
+                |s| s.id.as_deref(),
             );
-            let entries = crate::webrtc::source_policy::visible(
-                policy,
-                require,
-                rt.connectors.catalog_entries(),
-                |e| e.name.as_str(),
-            );
+            let services = shown.iter().map(|s| s.name.clone()).collect();
+            let entries = shown.iter().map(|s| s.catalog_entry()).collect();
             return Ok(vec![
                 StreamFrame::ServicesCatalog { services },
                 StreamFrame::ServicesCatalogDetailed { entries },
@@ -541,33 +609,28 @@ async fn open_via_registry(
         ));
     }
 
-    let service = meta.service_name.as_deref().or(match kind {
-        StreamKind::HttpPassthrough => Some("http"),
-        StreamKind::TlsPassthrough => Some("https"),
-        StreamKind::TcpConnect => None,
-    });
-
-    let Some(service_name) = service else {
+    let Some(service_name) = requested_service(kind, meta) else {
         return Err((
             OpenErrorCode::InvalidArgument,
             "OPEN requires service_name (or http/https kind)".into(),
         ));
     };
 
-    let source_policy = rt.offer.source.policy.as_ref();
+    // The Source asks by name; the grant names the service's permanent ID.
+    // An unknown name is refused like a forbidden one (no existence oracle).
+    let source_policy = rt.policy_snapshot();
+    let resolved = rt.connectors.resolve(service_name).ok();
     if let Err(reason) = crate::webrtc::source_policy::service_allowed(
-        source_policy,
+        source_policy.as_ref(),
         rt.policy.require_source_policy,
-        service_name,
-    ) {
-        warn!(event = "webrtc.stream_refused_by_source_policy", session_id = %rt.offer.connection_id, service = service_name, zone = ?source_policy.and_then(|p| p.zone.as_deref()), ski = ?source_policy.map(|p| p.ski.as_str()));
+        resolved.and_then(|(svc, _)| svc.id.as_deref()),
+    )
+    .and_then(|()| resolved.map(|_| ()).ok_or("service not allowed for this Source"))
+    {
+        warn!(event = "webrtc.stream_refused_by_source_policy", session_id = %rt.offer.connection_id, service = service_name, zone = ?source_policy.as_ref().and_then(|p| p.zone.as_deref()), ski = ?source_policy.as_ref().map(|p| p.ski.as_str()));
         return Err((OpenErrorCode::Unauthorized, reason.into()));
     }
-
-    let (svc, connector) = rt
-        .connectors
-        .resolve(service_name)
-        .map_err(|e| (OpenErrorCode::ServiceNotFound, e.to_string()))?;
+    let (svc, connector) = resolved.expect("checked above");
 
     let connect_kind = if svc.kind != kind { svc.kind } else { kind };
     connector.connect(connect_kind, meta).await.map_err(|e| {

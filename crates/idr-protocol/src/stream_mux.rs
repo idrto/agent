@@ -65,6 +65,9 @@ pub const MAX_STREAMS_PER_SESSION: usize = 256;
 /// `Reset.reason` when a peer sends past the window it was granted.
 pub const RESET_FLOW_CONTROL: u16 = 2;
 
+/// `Reset.reason` when the Target withdrew the Source's permission for the stream.
+pub const RESET_REVOKED: u16 = 3;
+
 /// Upper bound on send credit a peer may grant; `WindowUpdate`s beyond it are ignored.
 pub const MAX_SEND_CREDIT: u32 = 64 * 1024 * 1024;
 

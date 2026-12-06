@@ -164,7 +164,14 @@ pub fn verify(
         return Err(SkiMismatch);
     }
     if let Some(host) = &trust.require_dns {
-        if !dns_names(leaf).iter().any(|n| n.eq_ignore_ascii_case(host)) {
+        // Compare canonical names: a certificate may spell the Target the
+        // raw way (older billing) or DNS-safe; both name the same Target.
+        let want = crate::fqhn::canonicalize(host).map_err(|_| HostMismatch)?;
+        let names = dns_names(leaf);
+        if !names
+            .iter()
+            .any(|n| crate::fqhn::canonicalize(n).is_ok_and(|n| n == want))
+        {
             return Err(HostMismatch);
         }
     }

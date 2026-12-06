@@ -9,6 +9,7 @@ use idr_target::config::{GatewayCredentialMode, GatewayServiceConfig, GatewaySer
 fn gateway_registers_named_http_service() {
     let mut reg = ConnectorRegistry::new();
     let cfg = GatewayServiceConfig {
+        id: None,
         name: "ollama".into(),
         service_type: GatewayServiceType::Http,
         base_url: Some("http://127.0.0.1:11434".into()),
@@ -35,6 +36,7 @@ fn gateway_registers_named_http_service() {
 fn gateway_registers_tcp_service() {
     let mut reg = ConnectorRegistry::new();
     let cfg = GatewayServiceConfig {
+        id: None,
         name: "redis".into(),
         service_type: GatewayServiceType::Tcp,
         base_url: None,
@@ -60,6 +62,7 @@ fn gateway_registers_tcp_service() {
 fn postgres_catalog_defaults_source_and_tls() {
     let mut reg = ConnectorRegistry::new();
     let cfg = GatewayServiceConfig {
+        id: None,
         name: "postgres".into(),
         service_type: GatewayServiceType::Tcp,
         base_url: None,
@@ -89,6 +92,7 @@ fn postgres_catalog_defaults_source_and_tls() {
 #[test]
 fn postgres_explicit_tls_false_respected() {
     let cfg = GatewayServiceConfig {
+        id: None,
         name: "postgres".into(),
         service_type: GatewayServiceType::Tcp,
         base_url: None,

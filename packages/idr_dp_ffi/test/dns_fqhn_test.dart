@@ -8,6 +8,7 @@ void main() {
     expect(c.dnsFqhn('laptop--muzamiltest9@gmail.com.idr.to'), want);
     expect(c.dnsFqhn(want), want);
     expect(dnsFqhn('laptop--muzamiltest9@gmail.com'), want);
-    expect(canonicalFqhn(want), 'laptop--muzamiltest9@gmail.com.idr.to');
+    // The FQHN stays DNS-safe through every IDR flow (fqhn fix).
+    expect(canonicalFqhn(want), want);
   });
 }

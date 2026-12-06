@@ -311,6 +311,14 @@ events:
   webrtc.open_failed_detail_stays_on_target: { kind: event, level: WARN, attrs: [session_id, stream_id, code, error.message], owner: idr-target }
   webrtc.peer_sent_goaway: { kind: event, level: DEBUG, attrs: [session_id], owner: idr-target }
   webrtc.stream_refused_by_source_policy: { kind: event, level: WARN, attrs: [session_id, service, zone, ski], owner: idr-target }
+  webrtc.source_access_withdrawn: { kind: event, level: INFO, attrs: [session_id, reason], owner: idr-target }
+  webrtc.source_policy_refresh_failed: { kind: event, level: WARN, attrs: [error.message], owner: idr-target }
+  webrtc.source_policy_update_rejected: { kind: event, level: WARN, attrs: [error.message], owner: idr-target }
+  webrtc.source_policy_update_applied: { kind: event, level: DEBUG, attrs: [sessions, changed], owner: idr-target }
+  webrtc.session_closed_access_withdrawn: { kind: event, level: INFO, attrs: [session_id, reason], owner: idr-target }
+  webrtc.session_closed_lease_expired: { kind: event, level: WARN, attrs: [session_id], owner: idr-target }
+  webrtc.stream_closed_grant_withdrawn: { kind: event, level: INFO, attrs: [session_id, stream_id], owner: idr-target }
+  presence.invalid_source_policy_update: { kind: event, level: WARN, attrs: [error.message], owner: idr-target }
   webrtc.auto_accepting_webrtc_session_offer: { kind: event, level: INFO, attrs: [session_id, fqhn, sdp_len], owner: idr-target }
   webrtc.insecure_dev_accepting_offer_despite_presence: { kind: event, level: WARN, attrs: [error.message, session_id], owner: idr-target }
   webrtc.received_turn_credentials: { kind: event, level: INFO, attrs: [session_id], owner: idr-target }
@@ -361,6 +369,7 @@ events:
   target.state.changed:    { kind: event, level: INFO, attrs: [from, to, since_ms], owner: idr_target, note: "since_ms = time spent in the previous state" }
   target.attention.raised: { kind: event, level: WARN, attrs: [code, status, agent_status], owner: idr_target }
   target.attention.cleared: { kind: event, level: INFO, attrs: [code], owner: idr_target }
+  target.service_catalog_report_failed: { kind: event, level: WARN, attrs: [], owner: idr_target }
   target.ca_backup.exported:       { kind: event, level: INFO, attrs: [count], owner: idr_target, note: "encrypted CA backup written (ADR-0021); count = CA keys in it" }
   target.ca_backup.restored:       { kind: event, level: INFO, attrs: [count], owner: idr_target, note: "CA backup validated and stored (ADR-0021)" }
   target.ca_backup.restore_failed: { kind: event, level: WARN, attrs: [reason], owner: idr_target, note: "restore refused; reason = Rust error code, no detail" }

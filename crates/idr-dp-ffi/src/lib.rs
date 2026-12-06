@@ -13,7 +13,7 @@ use std::slice;
 
 use idr_dp::{
     build_csr, ca_cert_pem_from_jwk_json, generate_ed25519_json, sign, sign_csr_with_ca_jwk_json,
-    sign_csr_with_issuer_chain_json, sign_intermediate_ca_json, sign_json, ski,
+    sign_ca_with_path_len_json, sign_csr_with_issuer_chain_json, sign_intermediate_ca_json, sign_json, ski,
 };
 
 thread_local! {
@@ -265,7 +265,7 @@ pub unsafe extern "C" fn idr_dp_dns_fqhn(fqhn: *const c_char, out: *mut *mut c_c
     })
 }
 
-/// Logical Target FQHN (`laptop--me-40x-2ecom.idr.to` → `laptop--me@x.com.idr.to`).
+/// Canonical DNS-safe Target FQHN; same as `idr_dp_dns_fqhn` (any spelling in).
 #[no_mangle]
 pub unsafe extern "C" fn idr_dp_canonical_fqhn(
     fqhn: *const c_char,
@@ -484,6 +484,45 @@ pub unsafe extern "C" fn idr_dp_sign_intermediate_ca(
             Err(code) => return code,
         };
         match sign_intermediate_ca_json(child, child_cn, parent, parent_cn) {
+            Ok(pem) => write_cstring(out_pem, pem),
+            Err(e) => {
+                set_error(e.to_string());
+                -3
+            }
+        }
+    })
+}
+
+/// Subordinate CA cert PEM with pathLenConstraint `path_len` (0..=2): a
+/// device intermediate (2), a zone CA that signs sub-zones (1), a sub-zone (0).
+#[no_mangle]
+pub unsafe extern "C" fn idr_dp_sign_ca_path_len(
+    child_public_jwk_json: *const c_char,
+    child_common_name: *const c_char,
+    parent_private_jwk_json: *const c_char,
+    parent_common_name: *const c_char,
+    path_len: c_int,
+    out_pem: *mut *mut c_char,
+) -> c_int {
+    dp_guarded!("idr_dp_sign_ca_path_len", IDR_DP_ERR_PANIC, {
+        clear_error();
+        if out_pem.is_null() || !(0..=2).contains(&path_len) {
+            set_error("bad argument");
+            return -1;
+        }
+        let args = (|| {
+            Ok::<_, c_int>((
+                arg(child_public_jwk_json, "child_public_jwk_json")?,
+                arg(child_common_name, "child_common_name")?,
+                arg(parent_private_jwk_json, "parent_private_jwk_json")?,
+                arg(parent_common_name, "parent_common_name")?,
+            ))
+        })();
+        let (child, child_cn, parent, parent_cn) = match args {
+            Ok(a) => a,
+            Err(code) => return code,
+        };
+        match sign_ca_with_path_len_json(child, child_cn, parent, parent_cn, path_len as u8) {
             Ok(pem) => write_cstring(out_pem, pem),
             Err(e) => {
                 set_error(e.to_string());

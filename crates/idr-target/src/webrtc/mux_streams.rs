@@ -22,7 +22,7 @@ use idr_core::{MuxOut, SendCredit, StreamPriority};
 use idr_protocol::stream_mux::{
     data_charge, MuxProfile, OpenErrorCode, StreamFrame, StreamKind, StreamOpenMeta,
     CREDIT_CONN_WINDOW, FEATURE_FLOW_CREDIT, FEATURE_PEER_OPEN, INITIAL_CONN_WINDOW,
-    INITIAL_STREAM_WINDOW, MAX_STREAMS_PER_SESSION, MIN_DATA_CHARGE, RESET_FLOW_CONTROL,
+    INITIAL_STREAM_WINDOW, MAX_STREAMS_PER_SESSION, MIN_DATA_CHARGE, RESET_FLOW_CONTROL, RESET_REVOKED,
     STREAM_MUX_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
@@ -95,6 +95,9 @@ pub struct MuxStreams {
     opens: OpenBucket,
     next_local_id: u32,
     local_opens: HashMap<u32, LocalOpen>,
+    /// Bridge task of every Source-opened stream, kept past half-close so a
+    /// revoked grant can still cut a response that is streaming back.
+    tasks: HashMap<u32, tokio::task::AbortHandle>,
 }
 
 impl MuxStreams {
@@ -116,6 +119,7 @@ impl MuxStreams {
             },
             next_local_id: 2,
             local_opens: HashMap::new(),
+            tasks: HashMap::new(),
         }
     }
 
@@ -224,7 +228,8 @@ impl MuxStreams {
         let connecting = self.connecting.clone();
         let dead = self.dead_tx.clone();
         connecting.fetch_add(1, Ordering::AcqRel);
-        tokio::spawn(async move {
+        self.tasks.retain(|_, t| !t.is_finished());
+        let task = tokio::spawn(async move {
             let result = connect.await;
             connecting.fetch_sub(1, Ordering::AcqRel);
             match result {
@@ -248,6 +253,28 @@ impl MuxStreams {
                 }
             }
         });
+        self.tasks.insert(stream_id, task.abort_handle());
+    }
+
+    /// The stream is open or still streaming back (half-closed).
+    pub fn is_live(&self, stream_id: u32) -> bool {
+        self.streams.contains_key(&stream_id)
+            || self.tasks.get(&stream_id).is_some_and(|t| !t.is_finished())
+    }
+
+    /// Target-side cut (permission revoked): stop the stream in both
+    /// directions, half-closed or not. The caller sends the returned `Reset`.
+    pub fn revoke(&mut self, stream_id: u32) -> Option<StreamFrame> {
+        let slot = self.on_reset(stream_id);
+        let task = self.tasks.remove(&stream_id).filter(|t| !t.is_finished());
+        let live = task.is_some();
+        if let Some(t) = task {
+            t.abort();
+        }
+        (slot || live).then_some(StreamFrame::Reset {
+            stream_id,
+            reason: RESET_REVOKED,
+        })
     }
 
     /// Bridge an already-connected upstream (accepts the stream immediately).
@@ -653,6 +680,36 @@ mod tests {
         }
         assert_eq!(stream_credit, 10 * 4 * CHUNK as u64);
         assert!(conn_credit > 0, "no connection credit after 1.25 MiB");
+    }
+
+    /// ADR 0022: a revoked grant cuts a response still streaming back after
+    /// the Source half-closed, even without flow credit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn revoke_cuts_a_half_closed_streaming_response() {
+        let (out, mut rx) = mux_out(128);
+        let mut streams = MuxStreams::new(out);
+        let tcp = upstream(|mut s| async move {
+            loop {
+                if s.write_all(b"token ").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        streams.attach(1, tcp, || {});
+        assert!(matches!(next_frame(&mut rx, Duration::from_secs(2)).await, Some(StreamFrame::OpenOk { .. })));
+        assert!(streams.on_half_close(1));
+        assert!(matches!(next_frame(&mut rx, Duration::from_secs(2)).await, Some(StreamFrame::Data { .. })));
+        assert!(streams.is_live(1));
+
+        let reset = streams.revoke(1).expect("live stream");
+        assert!(matches!(reset, StreamFrame::Reset { stream_id: 1, reason: RESET_REVOKED }));
+        // Drain what was queued before the cut; then nothing more arrives.
+        while next_frame(&mut rx, Duration::from_millis(200)).await.is_some() {}
+        assert!(next_frame(&mut rx, Duration::from_millis(300)).await.is_none());
+        assert!(!streams.is_live(1));
+        assert!(streams.revoke(1).is_none());
     }
 
     fn refused(r: Result<(), OpenRefusal>) -> OpenErrorCode {

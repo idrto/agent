@@ -204,6 +204,10 @@ pub struct InjectHeaderConfig {
 /// One `[[services]]` entry — application-agnostic gateway endpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GatewayServiceConfig {
+    /// Permanent service ID (UUID). Grants name this, never [name]: a rename
+    /// keeps it, a deleted and re-added service gets a new one. Set by the SDK.
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: String,
     #[serde(rename = "type", default)]
     pub service_type: GatewayServiceType,

@@ -1,5 +1,6 @@
 pub mod probe;
 
+pub mod authz;
 pub mod bridge;
 pub mod ice;
 pub mod local;

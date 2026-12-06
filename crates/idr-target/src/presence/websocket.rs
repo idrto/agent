@@ -325,6 +325,14 @@ impl PresenceWebSocketClient {
 
         let outbox = PresenceSignalingOutbox::from_quic(connection.clone());
         *self.signaling_outbox.lock().await = Some(outbox.clone());
+        self.webrtc_sessions
+            .authz
+            .set_uplink(crate::webrtc::authz::Uplink {
+                outbox: outbox.clone(),
+                identity: self.identity.clone(),
+                fqhn: self.fqhn.clone(),
+                role: self.role,
+            });
 
         let shutdown = self.shutdown.clone();
         let client = self.clone_for_task(outbox);
@@ -428,6 +436,14 @@ impl PresenceWebSocketClient {
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let outbox = PresenceSignalingOutbox::from_wss(out_tx.clone());
         *self.signaling_outbox.lock().await = Some(outbox.clone());
+        self.webrtc_sessions
+            .authz
+            .set_uplink(crate::webrtc::authz::Uplink {
+                outbox: outbox.clone(),
+                identity: self.identity.clone(),
+                fqhn: self.fqhn.clone(),
+                role: self.role,
+            });
 
         let mut write_sink = write;
         tokio::spawn(async move {
@@ -732,6 +748,26 @@ impl PresenceClientTask {
                             let _ = handler.handle_session_end(session_id, &outbox).await;
                         });
                     }
+                }
+            }
+            "authz_changed" => {
+                if let (Some(handler), Ok(msg)) = (
+                    self.webrtc.as_ref(),
+                    serde_json::from_str::<idr_protocol::authz::AuthzChanged>(text),
+                ) {
+                    handler.handle_authz_changed(&msg);
+                }
+            }
+            "source_policy_update" => {
+                match (
+                    self.webrtc.as_ref(),
+                    serde_json::from_str::<idr_protocol::authz::SourcePolicyUpdate>(text),
+                ) {
+                    (Some(handler), Ok(update)) => handler.handle_policy_update(&update),
+                    (Some(_), Err(e)) => {
+                        warn!(event = "presence.invalid_source_policy_update", error.message = %e)
+                    }
+                    (None, _) => {}
                 }
             }
             "turn_probe_ack" => {

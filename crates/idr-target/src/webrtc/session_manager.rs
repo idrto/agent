@@ -67,6 +67,8 @@ struct Inner {
 pub struct WebRtcSessionManager {
     cfg: WebRtcConfig,
     inner: Mutex<Inner>,
+    /// Live authorization of open sessions (ADR 0022).
+    pub authz: crate::webrtc::authz::AuthzRegistry,
 }
 
 impl WebRtcSessionManager {
@@ -74,7 +76,9 @@ impl WebRtcSessionManager {
         let mgr = Arc::new(Self {
             cfg,
             inner: Mutex::new(Inner::default()),
+            authz: Default::default(),
         });
+        tokio::spawn(mgr.authz.clone().run_refresher());
         let weak = Arc::downgrade(&mgr);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
@@ -190,6 +194,7 @@ impl WebRtcSessionManager {
     }
 
     fn release(&self, session_id: Uuid) {
+        self.authz.unregister(session_id);
         let mut inner = self.inner.lock();
         inner.sessions.remove(&session_id);
     }

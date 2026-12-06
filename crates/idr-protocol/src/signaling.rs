@@ -45,6 +45,10 @@ pub enum SignalingMessageType {
     WebRtcSessionEnd,
     #[serde(rename = "webrtc_session_ack", alias = "web_rtc_session_ack")]
     WebRtcSessionAck,
+    /// Live re-authorization (`authz` module).
+    AuthzChanged,
+    SourcePolicyRefresh,
+    SourcePolicyUpdate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -197,7 +197,12 @@ impl WebRtcSignalingHandler {
         #[cfg(feature = "webrtc")]
         {
             use crate::webrtc::session::{run_responder_session, SessionRuntime};
+            let live = self
+                .sessions
+                .authz
+                .register(offer.connection_id, offer.source.policy.clone());
             let runtime = SessionRuntime {
+                live,
                 ice_transport_policy: offer.ice.ice_transport_policy,
                 offer,
                 ice_servers,
@@ -233,6 +238,22 @@ impl WebRtcSignalingHandler {
         }
 
         Ok(())
+    }
+
+    /// Presence: billing changed access; re-check the affected sessions now.
+    pub fn handle_authz_changed(&self, msg: &idr_protocol::authz::AuthzChanged) {
+        self.sessions.authz.hint(&msg.source_skis);
+    }
+
+    /// Presence's signed answer to a refresh (ADR 0022). Unsigned or for
+    /// another Target: dropped, the lease then decides.
+    pub fn handle_policy_update(&self, update: &idr_protocol::authz::SourcePolicyUpdate) {
+        if let Err(e) = update.verify(&self.presence_key, &self.fqhn) {
+            warn!(event = "webrtc.source_policy_update_rejected", error.message = %e);
+            return;
+        }
+        let changed = self.sessions.authz.apply(update);
+        debug!(event = "webrtc.source_policy_update_applied", sessions = update.results.len(), changed);
     }
 
     pub async fn handle_ice_candidate(
