@@ -433,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn platform_without_turn_is_stun_only() {
+    fn platform_without_turn_is_an_error_unless_p2p_only() {
         let ice = SessionIceConfig {
             relay_mode: IceRelayMode::Platform,
             stun_policy: StunPolicy::GoogleAndIdr,
@@ -443,11 +443,8 @@ mod tests {
             ice_transport_policy: IceTransportPolicy::All,
             p2p_only: false,
         };
-        let merged = build_rtc_ice_servers(&ice, &[]).unwrap();
-        assert_eq!(merged.len(), 2);
-        assert!(merged
-            .iter()
-            .all(|s| s.urls.iter().all(|u| u.starts_with("stun:"))));
+        let err = build_rtc_ice_servers(&ice, &[]).unwrap_err();
+        assert_eq!(err, IceBuildError::MissingTurn);
     }
 
     #[test]
