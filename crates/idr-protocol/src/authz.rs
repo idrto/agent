@@ -177,7 +177,10 @@ mod tests {
         assert!(wire.verify(&vk, "hq--acme.idr.to").is_ok());
         assert!(wire.verify(&vk, "hq--other.idr.to").is_err());
         assert!(wire
-            .verify(&SigningKey::from_bytes(&[8; 32]).verifying_key(), "hq--acme.idr.to")
+            .verify(
+                &SigningKey::from_bytes(&[8; 32]).verifying_key(),
+                "hq--acme.idr.to"
+            )
             .is_err());
 
         // A deny turned into an allow no longer verifies.

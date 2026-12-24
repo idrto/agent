@@ -72,7 +72,11 @@ fn lease(secs: u32) -> Instant {
 impl AuthzRegistry {
     /// Start watching a session. Without a policy (no Source proof) there is
     /// nothing to re-check and the lease never lapses.
-    pub fn register(&self, session_id: Uuid, policy: Option<SourcePolicy>) -> watch::Receiver<Live> {
+    pub fn register(
+        &self,
+        session_id: Uuid,
+        policy: Option<SourcePolicy>,
+    ) -> watch::Receiver<Live> {
         let Some(p) = policy else {
             let far = Instant::now() + Duration::from_secs(10 * 365 * 24 * 3600);
             let (_tx, rx) = watch::channel(Live {
@@ -234,7 +238,12 @@ mod tests {
         }
     }
 
-    fn result(id: Uuid, ski: &str, p: Option<SourcePolicy>, reason: Option<&str>) -> SourcePolicyResult {
+    fn result(
+        id: Uuid,
+        ski: &str,
+        p: Option<SourcePolicy>,
+        reason: Option<&str>,
+    ) -> SourcePolicyResult {
         SourcePolicyResult {
             session_id: id,
             source_ski: ski.into(),
@@ -262,7 +271,10 @@ mod tests {
             ],
         );
         assert_eq!(reg.apply(&u1), 2);
-        assert_eq!(ra.borrow().policy.as_ref().unwrap().allowed_services, ["id-1"]);
+        assert_eq!(
+            ra.borrow().policy.as_ref().unwrap().allowed_services,
+            ["id-1"]
+        );
         assert!(ra.borrow().denied.is_none());
         assert_eq!(rb.borrow().denied.as_deref(), Some("source_revoked"));
 
@@ -273,7 +285,10 @@ mod tests {
             vec![result(a, "s1", Some(policy("s1", &["*"])), None)],
         );
         assert_eq!(reg.apply(&older), 0);
-        assert_eq!(ra.borrow().policy.as_ref().unwrap().allowed_services, ["id-1"]);
+        assert_eq!(
+            ra.borrow().policy.as_ref().unwrap().allowed_services,
+            ["id-1"]
+        );
 
         // An allow for another SKI under the right SKI is a deny, not a grant.
         let swapped = update(
@@ -293,12 +308,14 @@ mod tests {
         let id = Uuid::new_v4();
         let rx = reg.register(id, Some(policy("s1", &["*"])));
         assert!(rx.borrow().lease_until <= Instant::now() + Duration::from_secs(LEASE_SECS.into()));
-        let mut u = update(Utc::now(), vec![result(id, "s1", Some(policy("s1", &["*"])), None)]);
+        let mut u = update(
+            Utc::now(),
+            vec![result(id, "s1", Some(policy("s1", &["*"])), None)],
+        );
         u.valid_for_secs = u32::MAX;
         reg.apply(&u);
         assert!(
-            rx.borrow().lease_until
-                <= Instant::now() + Duration::from_secs(MAX_LEASE_SECS.into())
+            rx.borrow().lease_until <= Instant::now() + Duration::from_secs(MAX_LEASE_SECS.into())
         );
         let open = reg.register(Uuid::new_v4(), None);
         assert!(open.borrow().lease_until > Instant::now() + Duration::from_secs(86_400));

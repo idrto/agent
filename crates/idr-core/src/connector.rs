@@ -50,7 +50,9 @@ impl NamedService {
     }
 
     pub fn with_id(mut self, id: Option<String>) -> Self {
-        self.id = id.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        self.id = id
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         self
     }
 

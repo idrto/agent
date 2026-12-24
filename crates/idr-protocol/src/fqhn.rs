@@ -111,7 +111,10 @@ pub fn fqhn_digest(fqhn: &str) -> Result<[u8; 32]> {
     let encoded = parts(&canonical).is_ok_and(|(h, e)| !keeps_spelling(&h, &e));
     let key = match canonical.strip_suffix(IDR_TO_SUFFIX) {
         Some(body) if encoded => {
-            format!("{body}{}", dns_encoded_format::encode_component(IDR_TO_SUFFIX))
+            format!(
+                "{body}{}",
+                dns_encoded_format::encode_component(IDR_TO_SUFFIX)
+            )
         }
         _ => canonical,
     };
@@ -198,7 +201,9 @@ fn validate_raw_host(host: &str) -> Result<()> {
 fn validate_raw_label(label: &str) -> std::result::Result<(), ()> {
     let ok = !label.is_empty()
         && label.len() <= 63
-        && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !label.starts_with('-')
         && !label.ends_with('-')
         && !label.contains("--");
@@ -219,14 +224,15 @@ fn validate_raw_entity(entity: &str) -> Result<()> {
             && b.len() <= 63
             && edge(b[0])
             && edge(b[b.len() - 1])
-            && b.iter().all(|&c| edge(c) || c == b'-' || extra.contains(&c))
+            && b.iter()
+                .all(|&c| edge(c) || c == b'-' || extra.contains(&c))
     };
     let ok = match entity.split_once('@') {
         Some((local, domain)) => {
             !local.is_empty()
-                && local.bytes().all(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || b"._%+-".contains(&c)
-                })
+                && local
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._%+-".contains(&c))
                 && domain.split('.').all(|l| label(l, b""))
         }
         None => entity.split('.').all(|l| label(l, b"_")),
@@ -242,7 +248,10 @@ fn validate_dns_labels(fqhn: &str) -> Result<()> {
         if label.is_empty() || label.len() > 63 {
             return Err(invalid(format!("invalid label: {label}")));
         }
-        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return Err(invalid(format!("invalid chars in {label}")));
         }
         if label.starts_with('-') || label.ends_with('-') {
@@ -296,8 +305,14 @@ mod tests {
                 round_trip(host, slug, &want);
             }
         }
-        assert_eq!(from_parts("hq", "acme-2d40").unwrap(), "hq--acme-2d2d40.idr.to");
-        assert_eq!(from_parts("hq", "x-40y-2ecom").unwrap(), "hq--x-2d40y-2d2ecom.idr.to");
+        assert_eq!(
+            from_parts("hq", "acme-2d40").unwrap(),
+            "hq--acme-2d2d40.idr.to"
+        );
+        assert_eq!(
+            from_parts("hq", "x-40y-2ecom").unwrap(),
+            "hq--x-2d40y-2d2ecom.idr.to"
+        );
         assert_eq!(
             from_parts("m2.game.fin", "a-2db").unwrap(),
             "m2-2egame-2efin--a-2d2db.idr.to"
@@ -372,7 +387,10 @@ mod tests {
         assert_eq!(ok("Laptop.FIN--Acme.idr.to."), "laptop.fin--acme.idr.to");
         round_trip("m2.game.fin", "acme", "m2.game.fin--acme.idr.to");
         round_trip("ollama-box", "sp-tenant", "ollama-box--sp-tenant.idr.to");
-        assert!(from_parts("a--b", "acme").is_err(), "no `--` inside a label");
+        assert!(
+            from_parts("a--b", "acme").is_err(),
+            "no `--` inside a label"
+        );
         assert!(from_parts("laptop", "a--b").is_err());
     }
 
@@ -396,8 +414,17 @@ mod tests {
             fqhn_digest("laptop--muzamiltest9-40gmail-2ecom.idr.to").unwrap(),
             fqhn_digest("laptop--muzamiltest9@gmail.com").unwrap()
         );
-        assert_eq!(fqhn_digest("laptop.fin--acme").unwrap(), sha("laptop.fin--acme.idr.to"));
-        assert_eq!(fqhn_digest("laptop--acme.com").unwrap(), sha("laptop--acme.com.idr.to"));
-        assert_eq!(fqhn_digest("device-01.example.idr.to").unwrap(), sha("device-01.example.idr.to"));
+        assert_eq!(
+            fqhn_digest("laptop.fin--acme").unwrap(),
+            sha("laptop.fin--acme.idr.to")
+        );
+        assert_eq!(
+            fqhn_digest("laptop--acme.com").unwrap(),
+            sha("laptop--acme.com.idr.to")
+        );
+        assert_eq!(
+            fqhn_digest("device-01.example.idr.to").unwrap(),
+            sha("device-01.example.idr.to")
+        );
     }
 }

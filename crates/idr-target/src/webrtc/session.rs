@@ -454,7 +454,11 @@ async fn handle_mux_message(
                 if opened.len() >= 1024 {
                     opened.retain(|id, _| streams.is_live(*id));
                 }
-                let id = rt.connectors.resolve(name).ok().and_then(|(s, _)| s.id.clone());
+                let id = rt
+                    .connectors
+                    .resolve(name)
+                    .ok()
+                    .and_then(|(s, _)| s.id.clone());
                 opened.insert(stream_id, id);
             }
             // Connect off the session loop; DATA is buffered until it completes.
@@ -625,8 +629,11 @@ async fn open_via_registry(
         rt.policy.require_source_policy,
         resolved.and_then(|(svc, _)| svc.id.as_deref()),
     )
-    .and_then(|()| resolved.map(|_| ()).ok_or("service not allowed for this Source"))
-    {
+    .and_then(|()| {
+        resolved
+            .map(|_| ())
+            .ok_or("service not allowed for this Source")
+    }) {
         warn!(event = "webrtc.stream_refused_by_source_policy", session_id = %rt.offer.connection_id, service = service_name, zone = ?source_policy.as_ref().and_then(|p| p.zone.as_deref()), ski = ?source_policy.as_ref().map(|p| p.ski.as_str()));
         return Err((OpenErrorCode::Unauthorized, reason.into()));
     }

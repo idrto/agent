@@ -22,8 +22,8 @@ use idr_core::{MuxOut, SendCredit, StreamPriority};
 use idr_protocol::stream_mux::{
     data_charge, MuxProfile, OpenErrorCode, StreamFrame, StreamKind, StreamOpenMeta,
     CREDIT_CONN_WINDOW, FEATURE_FLOW_CREDIT, FEATURE_PEER_OPEN, INITIAL_CONN_WINDOW,
-    INITIAL_STREAM_WINDOW, MAX_STREAMS_PER_SESSION, MIN_DATA_CHARGE, RESET_FLOW_CONTROL, RESET_REVOKED,
-    STREAM_MUX_VERSION,
+    INITIAL_STREAM_WINDOW, MAX_STREAMS_PER_SESSION, MIN_DATA_CHARGE, RESET_FLOW_CONTROL,
+    RESET_REVOKED, STREAM_MUX_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
@@ -698,16 +698,33 @@ mod tests {
         })
         .await;
         streams.attach(1, tcp, || {});
-        assert!(matches!(next_frame(&mut rx, Duration::from_secs(2)).await, Some(StreamFrame::OpenOk { .. })));
+        assert!(matches!(
+            next_frame(&mut rx, Duration::from_secs(2)).await,
+            Some(StreamFrame::OpenOk { .. })
+        ));
         assert!(streams.on_half_close(1));
-        assert!(matches!(next_frame(&mut rx, Duration::from_secs(2)).await, Some(StreamFrame::Data { .. })));
+        assert!(matches!(
+            next_frame(&mut rx, Duration::from_secs(2)).await,
+            Some(StreamFrame::Data { .. })
+        ));
         assert!(streams.is_live(1));
 
         let reset = streams.revoke(1).expect("live stream");
-        assert!(matches!(reset, StreamFrame::Reset { stream_id: 1, reason: RESET_REVOKED }));
+        assert!(matches!(
+            reset,
+            StreamFrame::Reset {
+                stream_id: 1,
+                reason: RESET_REVOKED
+            }
+        ));
         // Drain what was queued before the cut; then nothing more arrives.
-        while next_frame(&mut rx, Duration::from_millis(200)).await.is_some() {}
-        assert!(next_frame(&mut rx, Duration::from_millis(300)).await.is_none());
+        while next_frame(&mut rx, Duration::from_millis(200))
+            .await
+            .is_some()
+        {}
+        assert!(next_frame(&mut rx, Duration::from_millis(300))
+            .await
+            .is_none());
         assert!(!streams.is_live(1));
         assert!(streams.revoke(1).is_none());
     }

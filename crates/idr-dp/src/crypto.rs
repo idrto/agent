@@ -286,21 +286,26 @@ mod tests {
         let root_pem = ca_cert_pem_from_jwk_json(&jwk(&root.private_jwk), &root.ski).unwrap();
         let mut parent = (jwk(&root.private_jwk), root.ski.clone(), root_pem.clone());
         let mut chain = vec![root_pem.clone()];
-        let mut levels = vec![serde_json::json!({"ski": root.ski, "publicJwk": root.public_jwk, "certPem": root_pem})];
+        let mut levels = vec![
+            serde_json::json!({"ski": root.ski, "publicJwk": root.public_jwk, "certPem": root_pem}),
+        ];
         for want in [2u8, 1, 0] {
             let k = dp_rust_mtls::generate_ed25519().unwrap();
-            let pem = sign_ca_with_path_len_json(&jwk(&k.public_jwk), &k.ski, &parent.0, &parent.1, want)
-                .unwrap();
+            let pem =
+                sign_ca_with_path_len_json(&jwk(&k.public_jwk), &k.ski, &parent.0, &parent.1, want)
+                    .unwrap();
             assert!(verify_ed25519_cert_against_issuer(&pem, &parent.2).unwrap());
             assert_eq!(path_len(&pem), Some(want));
             chain.insert(0, pem.clone());
-            levels.push(serde_json::json!({"ski": k.ski, "publicJwk": k.public_jwk, "certPem": pem}));
+            levels
+                .push(serde_json::json!({"ski": k.ski, "publicJwk": k.public_jwk, "certPem": pem}));
             parent = (jwk(&k.private_jwk), k.ski.clone(), pem);
         }
         // The sub-zone CA signs a leaf whose chain runs to the root.
         let member = generate_ed25519_material().unwrap();
         let csr = build_csr(&member.private_pem.expose(), "m2.game.fin--acme").unwrap();
-        let leaf = sign_csr_with_issuer_chain(&csr, &parent.0, &parent.1, &chain.concat(), None).unwrap();
+        let leaf =
+            sign_csr_with_issuer_chain(&csr, &parent.0, &parent.1, &chain.concat(), None).unwrap();
         assert!(verify_ed25519_cert_against_issuer(&leaf.leaf_pem, &parent.2).unwrap());
         assert!(leaf.chain_pem.contains(root_pem.trim()));
         // Billing's CA-chain tests use real certs from here (public parts only).
@@ -314,9 +319,18 @@ mod tests {
         }
         // Deeper than the V1 hierarchy is refused.
         let k = dp_rust_mtls::generate_ed25519().unwrap();
-        assert!(sign_ca_with_path_len_json(&jwk(&k.public_jwk), &k.ski, &parent.0, &parent.1, 3).is_err());
+        assert!(
+            sign_ca_with_path_len_json(&jwk(&k.public_jwk), &k.ski, &parent.0, &parent.1, 3)
+                .is_err()
+        );
         // The default stays a leaf-only CA.
-        let z = sign_intermediate_ca_json(&jwk(&k.public_jwk), &k.ski, &jwk(&root.private_jwk), &root.ski).unwrap();
+        let z = sign_intermediate_ca_json(
+            &jwk(&k.public_jwk),
+            &k.ski,
+            &jwk(&root.private_jwk),
+            &root.ski,
+        )
+        .unwrap();
         assert_eq!(path_len(&z), Some(0));
     }
 }

@@ -253,7 +253,11 @@ impl WebRtcSignalingHandler {
             return;
         }
         let changed = self.sessions.authz.apply(update);
-        debug!(event = "webrtc.source_policy_update_applied", sessions = update.results.len(), changed);
+        debug!(
+            event = "webrtc.source_policy_update_applied",
+            sessions = update.results.len(),
+            changed
+        );
     }
 
     pub async fn handle_ice_candidate(

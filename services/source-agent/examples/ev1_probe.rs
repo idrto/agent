@@ -24,7 +24,9 @@ use tokio::time::timeout;
 async fn main() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let a: Vec<String> = std::env::args().collect();
-    let out = run(&a).await.unwrap_or_else(|e| json!({"stage": "setup", "error": format!("{e:#}")}));
+    let out = run(&a)
+        .await
+        .unwrap_or_else(|e| json!({"stage": "setup", "error": format!("{e:#}")}));
     println!("{out}");
 }
 
@@ -81,21 +83,34 @@ async fn run(a: &[String]) -> Result<serde_json::Value> {
     };
     let connect_ms = t0.elapsed().as_millis();
     let t1 = Instant::now();
-    let mut stream = match timeout(Duration::from_secs(15), session.open_named_stream(service)).await {
+    let mut stream = match timeout(Duration::from_secs(15), session.open_named_stream(service))
+        .await
+    {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             let v = err("open", t1.elapsed().as_millis(), format!("{e:#}"));
             let _ = session.close().await;
             return Ok(json!({"connect_ms": connect_ms, "result": v}));
         }
-        Err(_) => return Ok(json!({"connect_ms": connect_ms, "result": err("open", 15000, "timeout")})),
+        Err(_) => {
+            return Ok(json!({"connect_ms": connect_ms, "result": err("open", 15000, "timeout")}))
+        }
     };
     let mut buf = vec![0u8; 8192];
     let first = match exchange(&mut *stream, request.clone().into_bytes(), &mut buf).await {
-        Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n]).chars().take(120).collect::<String>(),
+        Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n])
+            .chars()
+            .take(120)
+            .collect::<String>(),
         Ok(Ok(_)) => return Ok(json!({"connect_ms": connect_ms, "result": err("data", 0, "eof")})),
-        Ok(Err(e)) => return Ok(json!({"connect_ms": connect_ms, "result": err("data", 0, format!("{e:#}"))})),
-        Err(_) => return Ok(json!({"connect_ms": connect_ms, "result": err("data", 5000, "timeout")})),
+        Ok(Err(e)) => {
+            return Ok(
+                json!({"connect_ms": connect_ms, "result": err("data", 0, format!("{e:#}"))}),
+            )
+        }
+        Err(_) => {
+            return Ok(json!({"connect_ms": connect_ms, "result": err("data", 5000, "timeout")}))
+        }
     };
     let mut held = serde_json::Value::Null;
     if hold > 0 {

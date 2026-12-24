@@ -12,8 +12,9 @@ use std::ptr;
 use std::slice;
 
 use idr_dp::{
-    build_csr, ca_cert_pem_from_jwk_json, generate_ed25519_json, sign, sign_csr_with_ca_jwk_json,
-    sign_ca_with_path_len_json, sign_csr_with_issuer_chain_json, sign_intermediate_ca_json, sign_json, ski,
+    build_csr, ca_cert_pem_from_jwk_json, generate_ed25519_json, sign, sign_ca_with_path_len_json,
+    sign_csr_with_ca_jwk_json, sign_csr_with_issuer_chain_json, sign_intermediate_ca_json,
+    sign_json, ski,
 };
 
 thread_local! {

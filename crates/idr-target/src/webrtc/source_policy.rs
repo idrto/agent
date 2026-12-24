@@ -22,15 +22,11 @@ pub fn service_allowed(
     match policy {
         None if require => Err("this Target only serves verified, enrolled Sources"),
         None => Ok(()),
-        Some(p)
-            if id.is_some()
-                && p.allowed_services.iter().any(|s| s.strip_prefix('!') == id) =>
-        {
+        Some(p) if id.is_some() && p.allowed_services.iter().any(|s| s.strip_prefix('!') == id) => {
             Err("service denied for this Source")
         }
         Some(p)
-            if p
-                .allowed_services
+            if p.allowed_services
                 .iter()
                 .any(|s| s == "*" || (id.is_some() && Some(s.as_str()) == id)) =>
         {
@@ -132,7 +128,10 @@ mod tests {
             visible(Some(&p), true, names.clone(), |n| Some(n.as_str())),
             vec!["ollama"]
         );
-        assert_eq!(visible(None, false, names.clone(), |n| Some(n.as_str())), names);
+        assert_eq!(
+            visible(None, false, names.clone(), |n| Some(n.as_str())),
+            names
+        );
         assert!(visible(None, true, names, |n| Some(n.as_str())).is_empty());
     }
 
@@ -143,7 +142,9 @@ mod tests {
         let p = zone(&[id]);
         assert!(service_allowed(Some(&p), true, Some(id)).is_ok());
         // Same name, new service (new ID): no inherited grant.
-        assert!(service_allowed(Some(&p), true, Some("0d6b1f00-0000-4000-8000-000000000001")).is_err());
+        assert!(
+            service_allowed(Some(&p), true, Some("0d6b1f00-0000-4000-8000-000000000001")).is_err()
+        );
         // A name in the list never matches anything.
         assert!(service_allowed(Some(&zone(&["ssh"])), true, Some(id)).is_err());
         // A service without an ID only through "*".
