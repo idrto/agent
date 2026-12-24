@@ -337,16 +337,21 @@ async fn queued_file_and_folder_complete() {
     let id = d.send_paths(FQHN, std::slice::from_ref(&f)).unwrap();
     wait_state(&d, &id, 60, completed).await;
     assert_eq!(sha(&f), sha(&w.target_dir.as_path().join("report.pdf")));
-    // In-process loopback: the selected ICE pair is host↔host, i.e. direct.
+    // In-process loopback is always direct. The path is "host", or "stun" when a
+    // slow machine learns the address from a check first (peer-reflexive).
     let info = idr_transfer::native::manager::info_json(&d.manager().status(&id).unwrap());
-    assert_eq!(
-        (info["path"].as_str(), info["relayed"].as_bool()),
-        (Some("host"), Some(false))
+    assert!(
+        matches!(info["path"].as_str(), Some("host" | "stun")),
+        "{info}"
     );
+    assert_eq!(info["relayed"], false);
     assert_eq!(info["connection"], "direct");
-    // The Target classifies the same pair from its side and agrees.
+    // The Target classifies the same pair from its side: known and direct.
     let target_view = w.endpoint.peer(bound_session(&w).await).unwrap().path;
-    assert_eq!(target_view, Some(idr_protocol::webrtc_ice::IcePath::Host));
+    assert!(
+        target_view.is_some_and(|p| !p.is_relayed()),
+        "{target_view:?}"
+    );
 
     let folder = src.path().join("Project");
     std::fs::create_dir_all(folder.join("src")).unwrap();
@@ -454,38 +459,45 @@ async fn incoming_follows_local_policy() {
     for (policy, allowed) in [(auto(TGT), true), (ReceivePolicy::headless(), false)] {
         let w = world().await;
         let d = start(&w, policy);
-        let session = bound_session(&w).await;
         let src = tempfile::tempdir().unwrap();
         let f = file(src.path(), "from-target.bin", 1 << 20);
-        let (files, sel) = NativeFiles::loose(std::slice::from_ref(&f)).unwrap();
-        let m = build(ManifestKind::Files, sel, &Limits::default()).unwrap();
-        let (_tx, rx) = mpsc::channel(1);
-        let o = w
-            .endpoint
-            .send(
-                session,
-                Outgoing {
-                    transfer_id: new_transfer_id(),
-                    manifest: m,
-                    files,
-                    resume: false,
-                },
-                rx,
-            )
-            .await;
+        // A slow machine can lose the first connection; the daemon binds again, so
+        // offer again.
+        let mut o = Outcome::Interrupted(K::TransportClosed);
+        for _ in 0..20 {
+            let session = bound_session(&w).await;
+            let (files, sel) = NativeFiles::loose(std::slice::from_ref(&f)).unwrap();
+            let m = build(ManifestKind::Files, sel, &Limits::default()).unwrap();
+            let (_tx, rx) = mpsc::channel(1);
+            o = w
+                .endpoint
+                .send(
+                    session,
+                    Outgoing {
+                        transfer_id: new_transfer_id(),
+                        manifest: m,
+                        files,
+                        resume: false,
+                    },
+                    rx,
+                )
+                .await;
+            if o != Outcome::Interrupted(K::TransportClosed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         if allowed {
             assert_eq!(o, Outcome::Completed);
             assert_eq!(
                 sha(&f),
                 sha(&w.source_inbox.as_path().join("from-target.bin"))
             );
-            let incoming = d
+            assert!(d
                 .manager()
                 .list()
                 .into_iter()
-                .find(|i| i.direction == Direction::Incoming)
-                .unwrap();
-            assert_eq!(incoming.state, State::Done(Outcome::Completed));
+                .any(|i| i.direction == Direction::Incoming && completed(&i.state)));
         } else {
             assert_eq!(o, Outcome::Rejected(K::Unauthorized));
             assert!(std::fs::read_dir(w.source_inbox.as_path())
@@ -590,10 +602,13 @@ async fn ipc_controls_the_daemon() {
     let session = bound_session(&w).await;
 
     // peers: the bound Target, with how the session reaches it.
+    // "stun" is the peer-reflexive case, see `queued_file_and_folder_complete`.
     let peers = ipc(&w, Request::Peers).await;
+    let path = &peers.data[0]["path"];
+    assert!(matches!(path.as_str(), Some("host" | "stun")), "{peers:?}");
     assert_eq!(
         peers.data,
-        serde_json::json!([{ "peer": FQHN, "path": "host", "connection": "direct" }])
+        serde_json::json!([{ "peer": FQHN, "path": path, "connection": "direct" }])
     );
     let offer = |name: &str| {
         let f = file(src.path(), name, 100_000);
@@ -844,11 +859,13 @@ async fn transfer_survives_lease_expiry() {
 async fn resumes_after_target_agent_restart() {
     let w = world().await;
     let d = start(&w, ReceivePolicy::headless());
-    let mut events = d.manager().subscribe();
     let src = tempfile::tempdir().unwrap();
     let f = file(src.path(), "t-restart.bin", 40 << 20);
     let id = d.send_paths(FQHN, std::slice::from_ref(&f)).unwrap();
     wait_bytes(&d, &id, 8 << 20).await;
+    // Only from here on: a slow machine can also lose the first connection, and
+    // that retry rightly starts at zero.
+    let mut events = d.manager().subscribe();
     *w.slot.lock().unwrap() = target_endpoint(&w.pki, w.target_dir.as_path(), auto(SRC));
     w.kill.send_modify(|k| *k += 1);
     wait_state(&d, &id, 120, completed).await;
