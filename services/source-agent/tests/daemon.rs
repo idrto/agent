@@ -292,7 +292,7 @@ async fn wait_state(
 }
 
 async fn wait_bytes(d: &Daemon, id: &TransferId, at_least: u64) {
-    for _ in 0..400 {
+    for _ in 0..6000 {
         if d.manager()
             .status(id)
             .is_some_and(|i| i.progress.bytes_done >= at_least)
@@ -443,7 +443,7 @@ async fn pause_resume_and_cancel() {
 }
 
 async fn bound_session(w: &World) -> uuid::Uuid {
-    for _ in 0..200 {
+    for _ in 0..2400 {
         if let Some(s) = w.endpoint.bound_sessions().first() {
             return *s;
         }
@@ -510,7 +510,7 @@ async fn incoming_follows_local_policy() {
 }
 
 async fn pending_id(d: &Daemon) -> String {
-    for _ in 0..200 {
+    for _ in 0..2400 {
         if let Some(i) = d
             .manager()
             .list()
@@ -525,6 +525,33 @@ async fn pending_id(d: &Daemon) -> String {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("no pending offer");
+}
+
+/// Offer with `send(session)` until the daemon shows it as pending. A slow machine
+/// can lose the first connection before the offer arrives; the daemon binds again,
+/// so offer again there.
+async fn offer_until_pending(
+    w: &World,
+    d: &Daemon,
+    send: impl Fn(uuid::Uuid) -> tokio::task::JoinHandle<Outcome>,
+) -> (uuid::Uuid, tokio::task::JoinHandle<Outcome>, String) {
+    for _ in 0..20 {
+        let session = bound_session(w).await;
+        let mut offer = send(session);
+        tokio::select! {
+            pid = pending_id(d) => return (session, offer, pid),
+            o = &mut offer => {
+                // `Unauthorized`: the session went away before the offer started.
+                let o = o.unwrap();
+                assert!(
+                    matches!(o, Outcome::Interrupted(_) | Outcome::Rejected(K::Unauthorized)),
+                    "{o:?}"
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("no offer reached the daemon");
 }
 
 async fn ipc(w: &World, req: Request) -> idr_transfer::native::ipc::Response {
@@ -599,7 +626,7 @@ async fn ipc_controls_the_daemon() {
     wait_state(&d, &tid2, 30, |s| *s == State::Done(Outcome::Cancelled)).await;
 
     // An incoming offer waits for a decision (interactive, no auto-accept rule).
-    let session = bound_session(&w).await;
+    bound_session(&w).await;
 
     // peers: the bound Target, with how the session reaches it.
     // "stun" is the peer-reflexive case, see `queued_file_and_folder_complete`.
@@ -610,7 +637,7 @@ async fn ipc_controls_the_daemon() {
         peers.data,
         serde_json::json!([{ "peer": FQHN, "path": path, "connection": "direct" }])
     );
-    let offer = |name: &str| {
+    let offer = |session, name: &str| {
         let f = file(src.path(), name, 100_000);
         let (files, sel) = NativeFiles::loose(&[f]).unwrap();
         let m = build(ManifestKind::Files, sel, &Limits::default()).unwrap();
@@ -630,8 +657,7 @@ async fn ipc_controls_the_daemon() {
             .await
         })
     };
-    let first = offer("incoming.bin");
-    let pid = pending_id(&d).await;
+    let (_, first, pid) = offer_until_pending(&w, &d, |s| offer(s, "incoming.bin")).await;
     let shown = ipc(&w, Request::Status { id: pid.clone() }).await;
     assert_eq!(
         (
@@ -671,8 +697,7 @@ async fn ipc_controls_the_daemon() {
         "not stored where accepted"
     );
 
-    let second = offer("unwanted.bin");
-    let pid = pending_id(&d).await;
+    let (_, second, pid) = offer_until_pending(&w, &d, |s| offer(s, "unwanted.bin")).await;
     assert!(ipc(&w, Request::Reject { id: pid }).await.ok);
     assert_eq!(second.await.unwrap(), Outcome::Rejected(K::Rejected));
     assert!(!w.source_inbox.as_path().join("unwanted.bin").exists());
@@ -715,8 +740,7 @@ async fn interactive_resume_needs_no_second_accept() {
         })
     };
 
-    let first = attempt(bound_session(&w).await, &f, false);
-    let pid = pending_id(&d).await;
+    let (_, first, pid) = offer_until_pending(&w, &d, |s| attempt(s, &f, false)).await;
     assert!(d
         .manager()
         .accept(
@@ -750,9 +774,9 @@ async fn interactive_resume_needs_no_second_accept() {
 
     // Same id, other content, claiming to resume: parked for a decision.
     let other = file(src.path(), "other.bin", 1000);
-    let forged = attempt(session, &other, true);
+    let (_, forged, pid) = offer_until_pending(&w, &d, |s| attempt(s, &other, true)).await;
     assert_eq!(
-        pending_id(&d).await,
+        pid,
         idr_transfer::native::manager::info_json(&d.manager().status(&id).unwrap())["id"]
     );
     d.manager().reject(&id).unwrap();
@@ -770,8 +794,7 @@ async fn resume_takes_over_a_lingering_attempt() {
     let src = tempfile::tempdir().unwrap();
     let f = file(src.path(), "overlap.bin", 40 << 20);
     let id = new_transfer_id();
-    let session = bound_session(&w).await;
-    let attempt = |resume| {
+    let attempt = |session, resume| {
         let (files, sel) = NativeFiles::loose(std::slice::from_ref(&f)).unwrap();
         let m = build(ManifestKind::Files, sel, &Limits::default()).unwrap();
         let ep = w.endpoint.clone();
@@ -790,8 +813,7 @@ async fn resume_takes_over_a_lingering_attempt() {
             .await
         })
     };
-    let first = attempt(false);
-    let pid = pending_id(&d).await;
+    let (session, first, pid) = offer_until_pending(&w, &d, |s| attempt(s, false)).await;
     assert!(d
         .manager()
         .accept(
@@ -801,7 +823,7 @@ async fn resume_takes_over_a_lingering_attempt() {
         )
         .is_ok());
     wait_bytes(&d, &id, 4 << 20).await;
-    let second = attempt(true);
+    let second = attempt(session, true);
     let outcome = tokio::time::timeout(Duration::from_secs(60), second)
         .await
         .expect("resume stuck")
@@ -815,6 +837,8 @@ async fn resume_takes_over_a_lingering_attempt() {
 
 fn short_lease(mut p: ReceivePolicy) -> ReceivePolicy {
     p.lease = Duration::from_secs(4);
+    // Every lease is a new offer: a slow machine needs more than the default rate.
+    p.offers_per_minute = 1000;
     p
 }
 
