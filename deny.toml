@@ -4,11 +4,23 @@
 # "none" — unmaintained crates are not treated as errors.
 unmaintained = "none"
 yanked = "warn"
+ignore = [
+    # curve25519-dalek 4.1.3 is affected only when built with nightly Rust; every build here uses stable
+    # (rust-toolchain.toml). The fix needs ed25519-dalek 3. Drop this after that upgrade.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.1.3; we build on stable" },
+]
 
 [licenses]
 # The LLVM exception only adds permissions to Apache-2.0 (needed by winx, via cap-std on Windows).
-allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+# CDLA-Permissive-2.0: Mozilla's root certificate data (webpki-roots, webpki-root-certs).
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CDLA-Permissive-2.0"]
 confidence-threshold = 0.8
+# MPL-2.0 is copyleft per file: changes to these crates must stay public (github.com/idrto/datachannel-rs is).
+exceptions = [
+    { crate = "datachannel", allow = ["MPL-2.0"] },
+    { crate = "datachannel-sys", allow = ["MPL-2.0"] },
+    { crate = "webrtc-sdp", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"
