@@ -12,8 +12,9 @@ name = "idr_dp"
 crate-type = ["cdylib", "staticlib", "rlib"]
 path = "src/lib.rs"
 # The lib shares its name with its `idr-dp` dependency, which rustdoc cannot
-# resolve; there are no doctests.
+# resolve, and both would write docs to the same path; there are no doctests.
 doctest = false
+doc = false
 
 [dependencies]
 idr-telemetry = { workspace = true, features = ["subscriber"] }
